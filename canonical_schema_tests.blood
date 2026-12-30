@@ -1,0 +1,440 @@
+/// Conformance tests for Cap'n Proto Canonicalization (`canonical.blood`) porting ALL
+/// upstream vectors from `capnproto-rust/capnp/tests/canonicalize.rs` and
+/// `is_canonical_read_head_oob.rs`, plus `@budget(max_heap_allocs: 0)` proof for `is_canonical`,
+/// and comprehensive tests for the `.capnp` schema parser & layout calculator (`schema.blood`).
+namespace capnp
+
+// ---------------------------------------------------------------------------
+// Zero-allocation @budget(max_heap_allocs: 0) proof for `is_canonical`
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_is_canonical_check(framed_canon: [u8], non_canon_seg: [u8]) -> bool fails { CapnpError } {
+    let ok1: bool = is_canonical(framed_canon, ReaderOptions.default())?
+    let ok2: bool = is_canonical_segment(non_canon_seg, ReaderOptions.default())?
+    ok1 && !ok2
+}
+
+test "canonical: is_canonical & is_canonical_segment allocate zero heap memory (@budget)" {
+    let canon_seg: Vec<u8> = words_to_bytes([
+        word(0x00u8, 0u8, 0u8, 0u8, 0x02u8, 0u8, 0u8, 0u8),
+        word(0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8),
+        word(0x00u8, 0u8, 0u8, 0u8, 0x00u8, 0u8, 0u8, 0x80u8),
+    ])
+    let framed: Vec<u8> = write_segments_to_bytes([canon_seg.clone()])?
+    let non_canon: Vec<u8> = words_to_bytes([
+        word(0x00u8, 0u8, 0u8, 0u8, 0x01u8, 0u8, 0u8, 0u8),
+        0u64, // trailing zero data word
+    ])
+    assert zero_alloc_is_canonical_check(framed.view_of(), non_canon.view_of())?
+}
+
+// ---------------------------------------------------------------------------
+// Upstream `capnp/tests/canonicalize.rs` Exact Binary Vectors
+// ---------------------------------------------------------------------------
+
+test "canonical: upstream canonical_struct_list_charges_each_word_and_nesting_level" {
+    let seg: Vec<u8> = words_to_bytes([
+        word(1u8, 0u8, 0u8, 0u8, 39u8, 0u8, 0u8, 0u8), // InlineComposite, 4 body words
+        word(8u8, 0u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8),  // 2 elements, 1 data + 1 ptr
+        word(42u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8),
+        0u64,
+        0u64,
+        word(1u8, 0u8, 0u8, 0u8, 10u8, 0u8, 0u8, 0u8), // second element -> 1-byte list
+        word(7u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8),
+    ])
+    assert is_canonical_segment(seg.view_of(), ReaderOptions.new(7u64, 3u32))? == true
+    let r_lim: Result<bool, CapnpError> = try is_canonical_segment(seg.view_of(), ReaderOptions.new(6u64, 3u32))
+    assert r_lim == .Err(.ReadLimitExceeded)
+    let r_dep: Result<bool, CapnpError> = try is_canonical_segment(seg.view_of(), ReaderOptions.new(7u64, 2u32))
+    assert r_dep == .Err(.NestingLimitExceeded)
+}
+
+test "canonical: upstream null message, struct truncation, and struct list truncation" {
+    // 1. canonicalize_succeeds_on_null_message
+    let null_seg: Vec<u8> = words_to_bytes([0u64])
+    let mv_null: MessageView = MessageView.from_single_segment(null_seg.view_of(), ReaderOptions.default())?
+    assert is_canonical_message(mv_null)?
+    assert std.bytes.eq(canonicalize_segment(mv_null)?.view_of(), null_seg.view_of())
+
+    // 2. dont_truncate_struct_too_far
+    let seg_struct: Vec<u8> = words_to_bytes([
+        word(0x00u8, 0u8, 0u8, 0u8, 0x03u8, 0u8, 0u8, 0u8),
+        word(0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8),
+        word(0x00u8, 0u8, 0u8, 0u8, 0x00u8, 0u8, 0u8, 0x80u8),
+        0u64,
+    ])
+    let mv_st: MessageView = MessageView.from_single_segment(seg_struct.view_of(), ReaderOptions.default())?
+    assert !is_canonical_message(mv_st)?
+    let expected_st: Vec<u8> = words_to_bytes([
+        word(0x00u8, 0u8, 0u8, 0u8, 0x02u8, 0u8, 0u8, 0u8),
+        word(0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8),
+        word(0x00u8, 0u8, 0u8, 0u8, 0x00u8, 0u8, 0u8, 0x80u8),
+    ])
+    assert std.bytes.eq(canonicalize_segment(mv_st)?.view_of(), expected_st.view_of())
+
+    // 3. dont_truncate_struct_list_too_far
+    let seg_sl: Vec<u8> = words_to_bytes([
+        word(0x00u8, 0u8, 0u8, 0u8, 0x00u8, 0u8, 0x01u8, 0u8),
+        word(0x01u8, 0u8, 0u8, 0u8, 0x1fu8, 0u8, 0u8, 0u8),
+        word(0x04u8, 0u8, 0u8, 0u8, 0x03u8, 0u8, 0u8, 0u8),
+        word(0x22u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8),
+        word(0x00u8, 0u8, 0u8, 0u8, 0x00u8, 0u8, 0u8, 0x80u8),
+        0u64,
+    ])
+    let mv_sl: MessageView = MessageView.from_single_segment(seg_sl.view_of(), ReaderOptions.default())?
+    assert !is_canonical_message(mv_sl)?
+    let expected_sl: Vec<u8> = words_to_bytes([
+        word(0x00u8, 0u8, 0u8, 0u8, 0x00u8, 0u8, 0x01u8, 0u8),
+        word(0x01u8, 0u8, 0u8, 0u8, 0x17u8, 0u8, 0u8, 0u8),
+        word(0x04u8, 0u8, 0u8, 0u8, 0x02u8, 0u8, 0u8, 0u8),
+        word(0x22u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8),
+        word(0x00u8, 0u8, 0u8, 0u8, 0x00u8, 0u8, 0u8, 0x80u8),
+    ])
+    assert std.bytes.eq(canonicalize_segment(mv_sl)?.view_of(), expected_sl.view_of())
+
+    // 4. canonicalize_struct_from_primitive_list (`[0u16, 0x100u16]` -> each element canonicalized cleanly)
+    let mb: MessageBuilder = MessageBuilder.new()
+    let pl: ListBuilder = mb.init_root_list(.TwoBytes, 2u32)?
+    pl.set_u16(mut mb, 0u32, 0u16)?
+    pl.set_u16(mut mb, 1u32, 0x0100u16)?
+    let pl_bytes: Vec<u8> = write_message_to_bytes(mb)
+    let pl_mv: MessageView = read_message_from_flat_slice(pl_bytes.view_of(), ReaderOptions.default())?
+    let pl_lim: ReadLimiter = pl_mv.new_limiter()
+    let as_structs: ListReader = pl_mv.root_list(.InlineComposite, mut pl_lim)?
+    let c0: Vec<u8> = canonicalize_struct(as_structs.get_struct(0u32)?, mut pl_lim)?
+    let c1: Vec<u8> = canonicalize_struct(as_structs.get_struct(1u32)?, mut pl_lim)?
+    assert is_canonical(c0.view_of(), ReaderOptions.default())?
+    assert is_canonical(c1.view_of(), ReaderOptions.default())?
+    let v0: MessageView = read_message_from_flat_slice(c0.view_of(), ReaderOptions.default())?
+    let v1: MessageView = read_message_from_flat_slice(c1.view_of(), ReaderOptions.default())?
+    let l0: ReadLimiter = v0.new_limiter()
+    let l1: ReadLimiter = v1.new_limiter()
+    assert v0.root_struct(mut l0)?.get_u16(0u64, 0u16) == 0u16
+    assert v1.root_struct(mut l1)?.get_u16(0u64, 0u16) == 0x0100u16
+}
+
+test "canonical: upstream empty struct, preorder, dense packing, multi-segment, and padding vectors" {
+    // canonical_non_null_empty_struct_field -> true
+    let s_empty_ok: Vec<u8> = words_to_bytes([
+        word(0x00u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x02u8, 0u8),
+        word(0x04u8, 0u8, 0u8, 0u8, 0x01u8, 0u8, 0u8, 0u8),
+        word(0xfcu8, 0xffu8, 0xffu8, 0xffu8, 0u8, 0u8, 0u8, 0u8),
+        word(0xeeu8, 0xeeu8, 0xeeu8, 0xeeu8, 0xeeu8, 0xeeu8, 0xeeu8, 0xeeu8),
+    ])
+    assert is_canonical_segment(s_empty_ok.view_of(), ReaderOptions.default())?
+
+    // pointer_to_empty_struct_preorder_not_canonical -> false
+    let s_empty_bad: Vec<u8> = words_to_bytes([
+        word(0x00u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x02u8, 0u8),
+        word(0x04u8, 0u8, 0u8, 0u8, 0x01u8, 0u8, 0u8, 0u8),
+        word(0x04u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8),
+        word(0xeeu8, 0xeeu8, 0xeeu8, 0xeeu8, 0xeeu8, 0xeeu8, 0xeeu8, 0xeeu8),
+    ])
+    assert !is_canonical_segment(s_empty_bad.view_of(), ReaderOptions.default())?
+
+    // is_canonical_requires_pointer_preorder -> false
+    let s_preorder: Vec<u8> = words_to_bytes([
+        word(0x00u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x02u8, 0u8),
+        word(0x08u8, 0u8, 0u8, 0u8, 0x01u8, 0u8, 0u8, 0u8),
+        word(0x00u8, 0u8, 0u8, 0u8, 0x01u8, 0u8, 0u8, 0u8),
+        word(0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8),
+        word(0x07u8, 0x06u8, 0x05u8, 0x04u8, 0x03u8, 0x02u8, 0x01u8, 0x00u8),
+    ])
+    assert !is_canonical_segment(s_preorder.view_of(), ReaderOptions.default())?
+
+    // is_canonical_requires_dense_packing -> false
+    let s_gap: Vec<u8> = words_to_bytes([
+        word(0x04u8, 0u8, 0u8, 0u8, 0x01u8, 0u8, 0u8, 0u8),
+        0u64,
+        word(0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8),
+    ])
+    assert !is_canonical_segment(s_gap.view_of(), ReaderOptions.default())?
+
+    // simple_multisegment_message -> canonicalizes to single segment
+    let ms0: Vec<u8> = words_to_bytes([word(0x02u8, 0u8, 0u8, 0u8, 0x01u8, 0u8, 0u8, 0u8)])
+    let ms1: Vec<u8> = words_to_bytes([
+        word(0x00u8, 0u8, 0u8, 0u8, 0x01u8, 0u8, 0u8, 0u8),
+        word(0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8),
+    ])
+    let ms_framed: Vec<u8> = write_segments_to_bytes([move ms0, ms1.clone()])?
+    let ms_mv: MessageView = read_message_from_flat_slice(ms_framed.view_of(), ReaderOptions.default())?
+    assert !is_canonical_message(ms_mv)?
+    assert std.bytes.eq(canonicalize_segment(ms_mv)?.view_of(), ms1.view_of())
+
+    // multisegment_only_first_segment_used -> false, canonicalizes to seg0
+    let ms_unused1: Vec<u8> = words_to_bytes([word(0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8)])
+    let ms2_framed: Vec<u8> = write_segments_to_bytes([ms1.clone(), move ms_unused1])?
+    let ms2_mv: MessageView = read_message_from_flat_slice(ms2_framed.view_of(), ReaderOptions.default())?
+    assert !is_canonical_message(ms2_mv)?
+    assert std.bytes.eq(canonicalize_segment(ms2_mv)?.view_of(), ms1.view_of())
+
+    // is_canonical_rejects_unused_trailing_words -> false
+    let s_trail: Vec<u8> = words_to_bytes([
+        word(0x00u8, 0u8, 0u8, 0u8, 0x01u8, 0u8, 0u8, 0u8),
+        word(0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8),
+        0u64,
+    ])
+    assert !is_canonical_segment(s_trail.view_of(), ReaderOptions.default())?
+
+    // empty_inline_composite_list_of_0_sized_structs -> true & unchanged
+    let s_eic: Vec<u8> = words_to_bytes([
+        word(0x00u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x01u8, 0u8),
+        word(0x01u8, 0u8, 0u8, 0u8, 0x07u8, 0u8, 0u8, 0u8),
+        0u64,
+    ])
+    let mv_eic: MessageView = MessageView.from_single_segment(s_eic.view_of(), ReaderOptions.default())?
+    assert is_canonical_message(mv_eic)?
+    assert std.bytes.eq(canonicalize_segment(mv_eic)?.view_of(), s_eic.view_of())
+
+    // inline_composite_list_with_void_list -> true & unchanged
+    let s_icv: Vec<u8> = words_to_bytes([
+        word(0x01u8, 0u8, 0u8, 0u8, 0x0fu8, 0u8, 0u8, 0u8),
+        word(0x04u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x01u8, 0u8),
+        word(0x01u8, 0u8, 0u8, 0u8, 0x08u8, 0u8, 0u8, 0u8),
+    ])
+    let mv_icv: MessageView = MessageView.from_single_segment(s_icv.view_of(), ReaderOptions.default())?
+    assert is_canonical_message(mv_icv)?
+    assert std.bytes.eq(canonicalize_segment(mv_icv)?.view_of(), s_icv.view_of())
+
+    // is_canonical_rejects_inline_composite_list_with_inaccurate_word_length
+    let s_inacc: Vec<u8> = words_to_bytes([
+        word(0x00u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x02u8, 0u8),
+        word(0x05u8, 0u8, 0u8, 0u8, 0x17u8, 0u8, 0u8, 0u8),
+        word(0x08u8, 0u8, 0u8, 0u8, 0x01u8, 0u8, 0u8, 0u8),
+        word(0x04u8, 0u8, 0u8, 0u8, 0x01u8, 0u8, 0u8, 0u8),
+        word(0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8),
+        word(0x07u8, 0x06u8, 0x05u8, 0x04u8, 0x03u8, 0x02u8, 0x01u8, 0x00u8),
+    ])
+    assert !is_canonical_segment(s_inacc.view_of(), ReaderOptions.default())?
+
+    // truncate_data_section_inline_composite
+    let s_tdic: Vec<u8> = words_to_bytes([
+        word(0x01u8, 0u8, 0u8, 0u8, 0x17u8, 0u8, 0u8, 0u8),
+        word(0x04u8, 0u8, 0u8, 0u8, 0x01u8, 0u8, 0x01u8, 0u8),
+        0u64,
+        word(0x01u8, 0u8, 0u8, 0u8, 0x4au8, 0u8, 0u8, 0u8),
+        word(0x35u8, 0x35u8, 0x35u8, 0x2du8, 0x31u8, 0x32u8, 0x31u8, 0x32u8),
+        word(0x01u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8),
+    ])
+    let mv_tdic: MessageView = MessageView.from_single_segment(s_tdic.view_of(), ReaderOptions.default())?
+    assert !is_canonical_message(mv_tdic)?
+    let tdic_canon: Vec<u8> = canonicalize_segment(mv_tdic)?
+    assert is_canonical_segment(tdic_canon.view_of(), ReaderOptions.default())?
+
+    // truncate_pointer_section_inline_composite
+    let s_tpic: Vec<u8> = words_to_bytes([
+        word(0x01u8, 0u8, 0u8, 0u8, 0x27u8, 0u8, 0u8, 0u8),
+        word(0x08u8, 0u8, 0u8, 0u8, 0x01u8, 0u8, 0x01u8, 0u8),
+        0u64,
+        0u64,
+        word(0xaau8, 0xaau8, 0xaau8, 0xaau8, 0xaau8, 0xaau8, 0xaau8, 0xaau8),
+        0u64,
+    ])
+    let mv_tpic: MessageView = MessageView.from_single_segment(s_tpic.view_of(), ReaderOptions.default())?
+    assert !is_canonical_message(mv_tpic)?
+    let exp_tpic: Vec<u8> = words_to_bytes([
+        word(0x01u8, 0u8, 0u8, 0u8, 0x17u8, 0u8, 0u8, 0u8),
+        word(0x08u8, 0u8, 0u8, 0u8, 0x01u8, 0u8, 0u8, 0u8),
+        0u64,
+        word(0xaau8, 0xaau8, 0xaau8, 0xaau8, 0xaau8, 0xaau8, 0xaau8, 0xaau8),
+    ])
+    assert std.bytes.eq(canonicalize_segment(mv_tpic)?.view_of(), exp_tpic.view_of())
+
+    // list_padding_must_be_zero (3-byte list with dirty 4th byte)
+    let s_lpad: Vec<u8> = words_to_bytes([
+        word(0x01u8, 0u8, 0u8, 0u8, 0x1au8, 0u8, 0u8, 0u8),
+        word(0x01u8, 0x02u8, 0x03u8, 0x01u8, 0u8, 0u8, 0u8, 0u8),
+    ])
+    let mv_lpad: MessageView = MessageView.from_single_segment(s_lpad.view_of(), ReaderOptions.default())?
+    assert !is_canonical_message(mv_lpad)?
+    let exp_lpad: Vec<u8> = words_to_bytes([
+        word(0x01u8, 0u8, 0u8, 0u8, 0x1au8, 0u8, 0u8, 0u8),
+        word(0x01u8, 0x02u8, 0x03u8, 0x00u8, 0u8, 0u8, 0u8, 0u8),
+    ])
+    assert std.bytes.eq(canonicalize_segment(mv_lpad)?.view_of(), exp_lpad.view_of())
+
+    // bit_list_padding_must_be_zero (11-bit list with dirty 12th bit: 0x0f -> 0x07)
+    let s_bpad: Vec<u8> = words_to_bytes([
+        word(0x01u8, 0u8, 0u8, 0u8, 0x59u8, 0u8, 0u8, 0u8),
+        word(0xeeu8, 0x0fu8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8),
+    ])
+    let mv_bpad: MessageView = MessageView.from_single_segment(s_bpad.view_of(), ReaderOptions.default())?
+    assert !is_canonical_message(mv_bpad)?
+    let exp_bpad: Vec<u8> = words_to_bytes([
+        word(0x01u8, 0u8, 0u8, 0u8, 0x59u8, 0u8, 0u8, 0u8),
+        word(0xeeu8, 0x07u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8),
+    ])
+    assert std.bytes.eq(canonicalize_segment(mv_bpad)?.view_of(), exp_bpad.view_of())
+
+    // out_of_bounds_zero_sized_list_returns_error & void list & is_canonical_read_head_oob
+    let s_oob_z: Vec<u8> = words_to_bytes([word(0x01u8, 0u8, 0u8, 0x01u8, 0x02u8, 0u8, 0u8, 0u8)])
+    let r_oob_z: Result<bool, CapnpError> = try is_canonical_segment(s_oob_z.view_of(), ReaderOptions.default())
+    assert r_oob_z == .Err(.OutOfBoundsPointer)
+
+    let s_oob_v: Vec<u8> = words_to_bytes([word(0x01u8, 0u8, 0u8, 0x01u8, 0x10u8, 0u8, 0u8, 0u8)])
+    let r_oob_v: Result<bool, CapnpError> = try is_canonical_segment(s_oob_v.view_of(), ReaderOptions.default())
+    assert r_oob_v == .Err(.OutOfBoundsPointer)
+
+    // is_canonical_read_head_oob.rs
+    let s_rhoob: Vec<u8> = words_to_bytes([
+        word(0x00u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x01u8, 0u8),
+        word(0xf9u8, 0xffu8, 0xffu8, 0xffu8, 0x0fu8, 0u8, 0u8, 0u8),
+    ])
+    assert !is_canonical_segment(s_rhoob.view_of(), ReaderOptions.default())?
+
+    // far_pointer_to_same_segment -> false
+    let s_fsame: Vec<u8> = words_to_bytes([
+        word(0x0eu8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8),
+        word(0x08u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8),
+        word(0x00u8, 0u8, 0u8, 0u8, 0x02u8, 0u8, 0u8, 0u8),
+    ])
+    assert !is_canonical_segment(s_fsame.view_of(), ReaderOptions.default())?
+
+    // Canonicalizing a message with a Capability fails with CannotCanonicalizeCapability
+    let mc: MessageBuilder = MessageBuilder.new()
+    mc.set_root_capability(7u32)
+    let mc_bytes: Vec<u8> = write_message_to_bytes(mc)
+    let mc_mv: MessageView = read_message_from_flat_slice(mc_bytes.view_of(), ReaderOptions.default())?
+    let rc_err: Result<Vec<u8>, CapnpError> = try canonicalize(mc_mv)
+    assert rc_err == .Err(.CannotCanonicalizeCapability)
+}
+
+// ---------------------------------------------------------------------------
+// `.capnp` Schema Parser & Official Layout Packing Calculator Tests
+// ---------------------------------------------------------------------------
+
+test "schema: parse file ID, using, const, enum, struct hole-packing, unions, groups & nested types" {
+    let src: str = """
+@0xdbb9ad1f14bf0b36;
+# Official-style Cap'n Proto schema
+using Cxx = import "/capnp/c++.capnp";
+$$Cxx.namespace("demo::wire");
+
+const maxItems :UInt32 = 1024;
+const defaultHost :Text = "localhost";
+const piApprox :Float64 = 3.14159;
+
+enum Role {
+    guest @0;
+    member @1;
+    admin @2;
+}
+
+struct Packed {
+    # Tests Cap'n Proto official hole-packing order:
+    # @0 UInt8  -> word 0, byte 0 (bits 0..8)
+    # @1 UInt64 -> word 1, slot 0 (needs 64-bit alignment)
+    # @2 UInt16 -> word 0, slot 1 (bits 16..32, skips byte 1 for 16-bit align)
+    # @3 Bool   -> word 0, bit 8  (fills hole inside byte 1!)
+    # @4 UInt32 -> word 0, slot 1 (bits 32..64, fills upper half of word 0!)
+    # @5 Role   -> word 2, slot 0 (word 0 & 1 have no 16-bit hole left, except bits 9..16!)
+    # Total data words: 3!
+    tag @0 :UInt8 = 7;
+    big @1 :UInt64 = 0x1000;
+    port @2 :UInt16 = 8080;
+    active @3 :Bool = true;
+    count @4 :UInt32 = 42;
+    role @5 :Role = admin;
+    name @6 :Text = "anon";
+    tags @7 :List(Text);
+}
+
+struct Envelope @0x9a8b7c6d5e4f3a2b {
+    id @0 :UInt64;
+    meta :group {
+        version @1 :UInt16 = 1;
+        compressed @2 :Bool = false;
+    }
+    union {
+        empty @3 :Void;
+        code @4 :Int32;
+        message @5 :Text;
+    }
+    struct Inner {
+        x @0 :Float32;
+        y @1 :Float32;
+    }
+}
+"""
+    let sf: SchemaFile = parse_schema(src)?
+    assert sf.file_id == .Some(0xdbb9ad1f14bf0b36u64)
+    assert sf.usings.len() == 1u64
+    assert sf.usings[0u64].alias == "Cxx"
+    assert sf.consts.len() == 3u64
+    assert sf.consts[0u64].name == "maxItems"
+    assert sf.consts[0u64].value == .Uint { value: 1024u64 }
+    assert sf.consts[1u64].value == .Text { value: "localhost" }
+
+    // Enum check
+    let .Some(role_enum) = sf.find_enum("Role") else { assert false }
+    assert role_enum.enumerants.len() == 3u64
+    assert role_enum.enumerants[2u64].name == "admin" && role_enum.enumerants[2u64].ordinal == 2u16
+
+    // Packed struct hole-packing verification
+    let .Some(packed) = sf.find_struct("Packed") else { assert false }
+    assert packed.size == StructSize.new(3u16, 2u16)
+    let .Some(f_tag) = packed.find_field("tag") else { assert false }
+    let .Some(f_big) = packed.find_field("big") else { assert false }
+    let .Some(f_port) = packed.find_field("port") else { assert false }
+    let .Some(f_active) = packed.find_field("active") else { assert false }
+    let .Some(f_count) = packed.find_field("count") else { assert false }
+    let .Some(f_role) = packed.find_field("role") else { assert false }
+    let .Some(f_name) = packed.find_field("name") else { assert false }
+    let .Some(f_tags) = packed.find_field("tags") else { assert false }
+
+    assert f_tag.slot_offset == 0u32 && f_tag.bit_width == 8u32
+    assert f_big.slot_offset == 1u32 && f_big.bit_width == 64u32
+    assert f_port.slot_offset == 1u32 && f_port.bit_width == 16u32
+    assert f_active.slot_offset == 8u32 && f_active.bit_width == 1u32
+    assert f_count.slot_offset == 1u32 && f_count.bit_width == 32u32
+    assert f_role.slot_kind == .Data && f_role.bit_width == 16u32 && f_role.slot_offset == 8u32
+    assert f_name.slot_kind == .Pointer && f_name.slot_offset == 0u32
+    assert f_tags.slot_kind == .Pointer && f_tags.slot_offset == 1u32
+
+    // Envelope with group, union discriminant, and nested Inner struct
+    let .Some(env) = sf.find_struct("Envelope") else { assert false }
+    assert env.id == .Some(0x9a8b7c6d5e4f3a2bu64)
+    assert env.discriminant_offset_u16 == .Some(0u32)
+    let .Some(f_ver) = env.find_field("version") else { assert false }
+    assert f_ver.group_name == "meta"
+    let .Some(f_code) = env.find_field("code") else { assert false }
+    let .Some(f_msg) = env.find_field("message") else { assert false }
+    assert f_code.discriminant_value == .Some(1u16)
+    assert f_msg.discriminant_value == .Some(2u16) && f_msg.slot_kind == .Pointer
+
+    let .Some(inner) = sf.find_struct("Envelope.Inner") else { assert false }
+    assert inner.size == StructSize.new(1u16, 0u16)
+
+    // Schema-driven end-to-end wire encode & zero-copy decode using computed offsets!
+    let mb: MessageBuilder = MessageBuilder.new()
+    let sb: StructBuilder = mb.init_root_struct(packed.size)?
+    sb.set_u8(mut mb, f_tag.slot_offset.to_u64(), 99u8, 7u8)?
+    sb.set_u64(mut mb, f_big.slot_offset.to_u64(), 0xdead_beefu64, 0x1000u64)?
+    sb.set_u16(mut mb, f_port.slot_offset.to_u64(), 443u16, 8080u16)?
+    sb.set_bool_with_default(mut mb, f_active.slot_offset.to_u64(), false, .True)?
+    sb.set_u32(mut mb, f_count.slot_offset.to_u64(), 9001u32, 42u32)?
+    sb.set_text(mut mb, f_name.slot_offset.to_u64(), "capnp-blood")?
+
+    let wire: Vec<u8> = write_message_to_bytes(mb)
+    let mv: MessageView = read_message_from_flat_slice(wire.view_of(), ReaderOptions.default())?
+    let lim: ReadLimiter = mv.new_limiter()
+    let sr: StructReader = mv.root_struct(mut lim)?
+    assert sr.get_u8(f_tag.slot_offset.to_u64(), 7u8) == 99u8
+    assert sr.get_u64(f_big.slot_offset.to_u64(), 0x1000u64) == 0xdead_beefu64
+    assert sr.get_u16(f_port.slot_offset.to_u64(), 8080u16) == 443u16
+    assert sr.get_bool(f_active.slot_offset.to_u64(), true) == false
+    assert sr.get_u32(f_count.slot_offset.to_u64(), 42u32) == 9001u32
+    assert sr.get_text_str(f_name.slot_offset.to_u64(), mut lim)? == "capnp-blood"
+}
+
+test "schema: error diagnostics on malformed schemas" {
+    let dup_ord: Result<SchemaFile, CapnpError> = try parse_schema("struct Bad { a @0 :UInt32; b @0 :UInt32; }")
+    assert dup_ord is .Err(.SchemaParseError { code: .DuplicateOrdinal, .. })
+
+    let unclosed: Result<SchemaFile, CapnpError> = try parse_schema("struct Unclosed { a @0 :UInt32;")
+    assert unclosed is .Err(.SchemaParseError { code: .ExpectedBraceClose, .. })
+
+    let bad_id: Result<SchemaFile, CapnpError> = try parse_schema("@12345;")
+    assert bad_id is .Err(.SchemaParseError { code: .InvalidFileId, .. })
+}

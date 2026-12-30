@@ -1,0 +1,237 @@
+/// Property & fuzz tests using `std.Tape`:
+/// 1. Lossless Cap'n Proto packed encode/decode roundtrips (sparse, dense zeros, literal runs, random).
+/// 2. Multi-segment `MessageBuilder` -> framed wire -> packed -> `MessageView` -> `canonicalize`
+///    semantic equivalence and canonical idempotence (`canonicalize(canonicalize(m)) == canonicalize(m)`).
+/// 3. Trap-free fuzzing of framing, packed decompression, reader traversal, canonicalization, and
+///    `.capnp` schema parsing over arbitrary untrusted byte streams.
+namespace capnp
+
+priv fn draw_u64(mut t: std.Tape) -> u64 {
+    let hi: u64 = t.pick(0x1_0000_0000u64)
+    let lo: u64 = t.pick(0x1_0000_0000u64)
+    (hi << 32u64) | lo
+}
+
+priv fn draw_word_bytes(mut t: std.Tape, max_words: u64) -> Vec<u8> {
+    let words: u64 = t.pick(max_words + 1u64)
+    let mode: u64 = t.pick(4u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(words << 3u64)
+    for _ in 0u64..words {
+        if mode == 0u64 {
+            // Zero-heavy (stresses 0x00 runs)
+            if t.pick(3u64) != 0u64 {
+                out.push_u64_le(0u64)
+            } else {
+                out.push_u64_le(draw_u64(mut t))
+            }
+        } else if mode == 1u64 {
+            // Non-zero literal heavy (stresses 0xFF runs & 1-zero continuation heuristic)
+            let zero_budget: u64 = t.pick(3u64)
+            for b in 0u64..8u64 {
+                if zero_budget == 0u64 && b == 5u64 {
+                    out.push(0u8)
+                } else {
+                    out.push((1u64 + t.pick(255u64)).to_u8())
+                }
+            }
+        } else if mode == 2u64 {
+            // Sparse words (stresses intermediate bitmask tags 0x01..0xFE)
+            for _ in 0u64..8u64 {
+                if t.pick(4u64) == 0u64 {
+                    out.push((1u64 + t.pick(255u64)).to_u8())
+                } else {
+                    out.push(0u8)
+                }
+            }
+        } else {
+            // Uniform random bytes
+            for _ in 0u64..8u64 {
+                out.push(t.pick(256u64).to_u8())
+            }
+        }
+    }
+    out
+}
+
+test "prop: packed compression lossless roundtrip (owned & zero-alloc buffers)" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..12u64 {
+        let raw: Vec<u8> = draw_word_bytes(mut t, 96u64)
+        let packed: Vec<u8> = pack(raw.view_of())?
+        assert packed.len() <= pack_max_len(raw.len())
+
+        let unpacked: Vec<u8> = unpack(packed.view_of(), (raw.len() >> 3u64) + 8u64)?
+        assert std.bytes.eq(unpacked.view_of(), raw.view_of())
+
+        // Zero-alloc pack_into + unpack_into parity
+        let pbuf: Vec<u8> = Vec.filled<u8>(pack_max_len(raw.len()) + 8u64, 0u8)
+        let pm: [u8] = pbuf.slice_mut(0u64, pbuf.len())
+        let plen: u64 = pack_into(raw.view_of(), mut pm)?
+        assert std.bytes.eq(pbuf.view_of()[0u64..plen], packed.view_of())
+
+        let ubuf: Vec<u8> = Vec.filled<u8>(raw.len() + 8u64, 0xeeu8)
+        let um: [u8] = ubuf.slice_mut(0u64, ubuf.len())
+        let ulen: u64 = unpack_into(packed.view_of(), mut um)?
+        assert ulen == raw.len()
+        assert std.bytes.eq(ubuf.view_of()[0u64..ulen], raw.view_of())
+    }
+}
+
+test "prop: multi-segment builder, packed framing, and canonicalization equivalence + idempotence" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    // Tiny fixed segment size (1..=6 words) guarantees heavy multi-segment Far pointer generation
+    let seg_sz: u32 = (1u64 + t.pick(6u64)).to_u32()
+    let m: MessageBuilder = MessageBuilder.new_fixed(seg_sz)
+
+    let dw: u16 = (1u64 + t.pick(3u64)).to_u16()
+    let root: StructBuilder = m.init_root_struct(StructSize.new(dw, 4u16))?
+
+    let v_u64: u64 = draw_u64(mut t)
+    let def_u64: u64 = draw_u64(mut t)
+    let v_bool: bool = t.pick(2u64) == 1u64
+    root.set_u64(mut m, 0u64, v_u64, def_u64)?
+    if dw >= 2u16 {
+        root.set_bool(mut m, 64u64, v_bool)?
+    }
+
+    // Random ASCII text
+    let tlen: u64 = t.pick(32u64)
+    let tb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(tlen)
+    for _ in 0u64..tlen {
+        tb.push_byte((32u64 + t.pick(95u64)).to_u8())
+    }
+    let text_val: str = tb.to_str()?
+    root.set_text(mut m, 0u64, text_val)?
+
+    // Random Data payload
+    let dlen: u64 = t.pick(25u64)
+    let data_val: Vec<u8> = Vec.with_capacity<u8>(dlen)
+    for _ in 0u64..dlen { data_val.push(t.pick(256u64).to_u8()) }
+    root.set_data(mut m, 1u64, data_val.view_of())?
+
+    // Random Bit list
+    let blen: u32 = t.pick(24u64).to_u32()
+    let expected_bits: Vec<bool> = Vec.with_capacity<bool>(blen.to_u64())
+    let bl: ListBuilder = root.init_list(mut m, 2u64, .Bit, blen)?
+    for i in 0u32..blen {
+        let bv: bool = t.pick(2u64) == 1u64
+        expected_bits.push(bv)
+        bl.set_bool(mut m, i, bv)?
+    }
+
+    // Random InlineComposite struct list
+    let slen: u32 = t.pick(5u64).to_u32()
+    let expected_ids: Vec<u32> = Vec.with_capacity<u32>(slen.to_u64())
+    let sl: ListBuilder = root.init_struct_list(mut m, 3u64, slen, StructSize.new(2u16, 1u16))?
+    for i in 0u32..slen {
+        let idv: u32 = t.pick(0x1_0000_0000u64).to_u32()
+        expected_ids.push(idv)
+        let elem: StructBuilder = sl.get_struct(i)?
+        elem.set_u32(mut m, 0u64, idv, 0u32)?
+        if t.pick(2u64) == 1u64 {
+            elem.set_text(mut m, 0u64, "elem")?
+        }
+    }
+
+    // 1. Standard framed wire roundtrip
+    let framed: Vec<u8> = write_message_to_bytes(m)
+    let mv: MessageView = read_message_from_flat_slice(framed.view_of(), ReaderOptions.default())?
+
+    // 2. Packed message roundtrip matches framed bytes identically
+    let packed: Vec<u8> = write_packed_message(m)?
+    let owned_p: OwnedMessage = read_packed_message(packed.view_of(), ReaderOptions.default())?
+    assert std.bytes.eq(owned_p.as_bytes(), framed.view_of())
+
+    // 3. Canonicalize -> single segment, is_canonical == true, idempotent, and semantically identical!
+    let canon1: Vec<u8> = canonicalize(mv)?
+    assert is_canonical(canon1.view_of(), ReaderOptions.default())?
+    let cmv1: MessageView = read_message_from_flat_slice(canon1.view_of(), ReaderOptions.default())?
+    assert cmv1.segment_count() == 1u64
+
+    let canon2: Vec<u8> = canonicalize(cmv1)?
+    assert std.bytes.eq(canon1.view_of(), canon2.view_of())
+
+    // Verify all fields survive canonicalization losslessly
+    let lim: ReadLimiter = cmv1.new_limiter()
+    let sr: StructReader = cmv1.root_struct(mut lim)?
+    assert sr.get_u64(0u64, def_u64) == v_u64
+    if dw >= 2u16 {
+        assert sr.get_bool(64u64, false) == v_bool
+    }
+    assert sr.get_text_str(0u64, mut lim)? == text_val
+    assert std.bytes.eq(sr.get_data(1u64, mut lim)?, data_val.view_of())
+
+    let rbl: ListReader = sr.get_list(2u64, .Bit, mut lim)?
+    assert rbl.len() == blen
+    for i in 0u32..blen {
+        assert rbl.get_bool(i)? == expected_bits[i.to_u64()]
+    }
+
+    let rsl: ListReader = sr.get_struct_list(3u64, mut lim)?
+    assert rsl.len() == slen
+    for i in 0u32..slen {
+        assert rsl.get_struct(i)?.get_u32(0u64, 0u32) == expected_ids[i.to_u64()]
+    }
+}
+
+test "prop: trap-free fuzzing on arbitrary untrusted bytes across framing, packed, reader, canonical, schema" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let opts: ReaderOptions = ReaderOptions.new(512u64, 16u32)
+    let completed: u64 = 0u64
+
+    for _ in 0u64..16u64 {
+        let len: u64 = t.pick(80u64)
+        let raw: Vec<u8> = Vec.with_capacity<u8>(len)
+        for _ in 0u64..len {
+            raw.push(t.pick(256u64).to_u8())
+        }
+        let s: [u8] = raw.view_of()
+
+        // 1. Packed unpack & read_packed_message must never trap
+        let _ = try unpack(s, 256u64)
+        let _ = try read_packed_message(s, opts)
+
+        // 2. Framing + reader traversal + canonicalization must never trap
+        let parsed: Result<MessageView, CapnpError> = try read_message_from_flat_slice(s, opts)
+        if parsed is .Ok(mv) {
+            let l1: ReadLimiter = mv.new_limiter()
+            let _ = try mv.total_size(mut l1)
+            let l2: ReadLimiter = mv.new_limiter()
+            let _ = try mv.root_struct(mut l2)
+            let l3: ReadLimiter = mv.new_limiter()
+            let _ = try mv.root_list(.InlineComposite, mut l3)
+            let l4: ReadLimiter = mv.new_limiter()
+            let _ = try mv.root_text(mut l4)
+            let l5: ReadLimiter = mv.new_limiter()
+            let _ = try mv.root_data(mut l5)
+            let _ = try is_canonical_message(mv)
+            let canon_res: Result<Vec<u8>, CapnpError> = try canonicalize(mv)
+            if canon_res is .Ok(cb) {
+                assert is_canonical(cb.view_of(), opts)?
+            }
+        }
+
+        // 3. Raw single-segment interpretation (aligned prefix) must never trap
+        let aligned: u64 = len & (std.u64.MAX - 7u64)
+        if aligned > 0u64 {
+            let seg: [u8] = s[0u64..aligned]
+            let _ = try is_canonical_segment(seg, opts)
+            let mv_s: Result<MessageView, CapnpError> = try MessageView.from_single_segment(seg, opts)
+            if mv_s is .Ok(mvs) {
+                let ls: ReadLimiter = mvs.new_limiter()
+                let _ = try mvs.total_size(mut ls)
+                let _ = try canonicalize_segment(mvs)
+            }
+        }
+
+        // 4. Schema parser on arbitrary ASCII bytes must never trap
+        let ascii: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+        for i in 0u64..len {
+            ascii.push_byte(raw[i] & 0x7fu8)
+        }
+        let txt: str = ascii.to_str()?
+        let _ = try parse_schema(txt)
+        completed += 1u64
+    }
+    assert completed == 16u64
+}

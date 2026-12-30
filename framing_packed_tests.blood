@@ -1,0 +1,433 @@
+/// Unit, upstream conformance, and `@budget(max_heap_allocs: 0)` tests for Cap'n Proto
+/// standard stream framing (`framing.blood`) and packed stream compression (`packed.blood`).
+///
+/// Ports official binary vectors from `capnproto-rust/capnp/src/serialize.rs`,
+/// `capnp/src/serialize/no_alloc_buffer_segments.rs`, `capnp/src/serialize_packed.rs`,
+/// `capnp/tests/serialize_read_message_no_alloc.rs`, and `capnp/tests/message_size_in_words.rs`.
+namespace capnp
+
+// ---------------------------------------------------------------------------
+// Zero-allocation @budget(max_heap_allocs: 0) proofs for framing & packed codec
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_framing_and_packed(
+    framed: [u8],
+    packed: [u8],
+    mut scratch_pack: [u8],
+    mut scratch_exact: [u8],
+    mut scratch_msg: [u8],
+) -> bool fails { CapnpError } {
+    // 1. Zero-alloc multi-segment framing parse & segment lookup
+    let view: MessageView = read_message_from_flat_slice(framed, ReaderOptions.default())?
+    if view.segment_count() != 3u64 { return false }
+    let s0: [u8] = view.segment_bytes(0u32)?
+    let s1: [u8] = view.segment_bytes(1u32)?
+    let s2: [u8] = view.segment_bytes(2u32)?
+    if s0.len() != 8u64 || s1.len() != 16u64 || s2.len() != 8u64 { return false }
+
+    // 2. Zero-alloc pack_into + unpack_exact_into roundtrip
+    let plen: u64 = pack_into(framed, mut scratch_pack)?
+    let consumed: u64 = unpack_exact_into(scratch_pack[0u64..plen], mut scratch_exact)?
+    if consumed != plen { return false }
+    if !std.bytes.eq(scratch_exact, framed) { return false }
+
+    // 3. Zero-alloc unpack_message_into + zero-alloc read_message_from_flat_slice + root text read
+    let (unpacked_len, p_consumed) = unpack_message_into(packed, mut scratch_msg, ReaderOptions.default())?
+    if p_consumed != packed.len() { return false }
+    let pview: MessageView = read_message_from_flat_slice(scratch_msg[0u64..unpacked_len], ReaderOptions.default())?
+    let lim: ReadLimiter = pview.new_limiter()
+    let txt: [u8] = pview.root_text(mut lim)?
+    std.bytes.eq(txt, b"abcdefg")
+}
+
+test "framing & packed: zero heap allocations (@budget(max_heap_allocs: 0))" {
+    // Build a 3-segment framed buffer (header = 16 bytes, no padding since 3 is odd).
+    let seg0: Vec<u8> = words_to_bytes([word(1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8)])
+    let seg1: Vec<u8> = words_to_bytes([
+        word(0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8),
+        word(0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8),
+    ])
+    let seg2: Vec<u8> = words_to_bytes([word(0xaau8, 0u8, 0xbbu8, 0u8, 0xccu8, 0u8, 0xddu8, 0u8)])
+    let framed: Vec<u8> = write_segments_to_bytes([move seg0, move seg1, move seg2])?
+
+    // Packed vector of upstream `no_alloc_buffer_segments_from_buffer` ("abcdefg")
+    let raw_abc: Vec<u8> = [
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8,
+        0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x42u8, 0x00u8, 0x00u8, 0x00u8,
+        97u8, 98u8, 99u8, 100u8, 101u8, 102u8, 103u8, 0u8,
+    ]
+    let packed_abc: Vec<u8> = pack(raw_abc.view_of())?
+
+    let scratch_pack: Vec<u8> = Vec.filled<u8>(128u64, 0u8)
+    let scratch_exact: Vec<u8> = Vec.filled<u8>(framed.len(), 0u8)
+    let scratch_msg: Vec<u8> = Vec.filled<u8>(128u64, 0u8)
+    let sp: [u8] = scratch_pack.slice_mut(0u64, 128u64)
+    let se: [u8] = scratch_exact.slice_mut(0u64, framed.len())
+    let sm: [u8] = scratch_msg.slice_mut(0u64, 128u64)
+    assert zero_alloc_framing_and_packed(framed.view_of(), packed_abc.view_of(), mut sp, mut se, mut sm)?
+}
+
+// ---------------------------------------------------------------------------
+// Stream Framing Tests (upstream `serialize.rs` & `no_alloc_buffer_segments.rs`)
+// ---------------------------------------------------------------------------
+
+test "framing: header_byte_len alignment table" {
+    assert header_byte_len(1u64) == 8u64
+    assert header_byte_len(2u64) == 16u64
+    assert header_byte_len(3u64) == 16u64
+    assert header_byte_len(4u64) == 24u64
+    assert header_byte_len(100u64) == 408u64
+    assert header_byte_len(101u64) == 408u64
+}
+
+test "framing: upstream serialize.rs segment tables (1, 2, 3, 4 segments & zero-word seg)" {
+    // 1 segment, 0 words
+    let b0: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let v0: MessageView = read_message_from_flat_slice(b0.view_of(), ReaderOptions.default())?
+    assert v0.segment_count() == 1u64
+    assert v0.size_in_words() == 0u64
+    assert v0.segment_bytes(0u32)?.len() == 0u64
+
+    // 1 segment, 1 word
+    let b1: Vec<u8> = [
+        0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8,
+        10u8, 20u8, 30u8, 40u8, 50u8, 60u8, 70u8, 80u8,
+    ]
+    let v1: MessageView = read_message_from_flat_slice(b1.view_of(), ReaderOptions.default())?
+    assert v1.segment_count() == 1u64
+    assert v1.size_in_words() == 1u64
+    assert std.bytes.eq(v1.segment_bytes(0u32)?, b1.view_of()[8u64..16u64])
+
+    // 2 segments (1 word each) + 4-byte padding = 16-byte header
+    let b2: Vec<u8> = [
+        1u8, 0u8, 0u8, 0u8,
+        1u8, 0u8, 0u8, 0u8,
+        1u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8,
+        1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+        2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
+    ]
+    let v2: MessageView = read_message_from_flat_slice(b2.view_of(), ReaderOptions.default())?
+    assert v2.segment_count() == 2u64
+    assert v2.size_in_words() == 2u64
+    assert v2.segment_bytes(0u32)?[0u64] == 1u8
+    assert v2.segment_bytes(1u32)?[0u64] == 2u8
+    let bad_seg: Result<[u8], CapnpError> = try v2.segment_bytes(2u32)
+    assert bad_seg == .Err(.InvalidSegmentId { id: 2u32 })
+
+    // 3 segments: lengths 1, 1, 256 -> total 258 words (header 16 bytes, no padding)
+    let b3: Vec<u8> = Vec.filled<u8>(16u64 + 258u64 * 8u64, 0u8)
+    b3.put_u32_le(0u64, 2u32) // 3 segments
+    b3.put_u32_le(4u64, 1u32)
+    b3.put_u32_le(8u64, 1u32)
+    b3.put_u32_le(12u64, 256u32)
+    b3[16u64 + 16u64] = 0x99u8 // first byte of segment 2
+    let v3: MessageView = read_message_from_flat_slice(b3.view_of(), ReaderOptions.default())?
+    assert v3.segment_count() == 3u64
+    assert v3.size_in_words() == 258u64
+    assert v3.segment_bytes(2u32)?.len() == 256u64 * 8u64
+    assert v3.segment_bytes(2u32)?[0u64] == 0x99u8
+
+    // 4 segments: lengths 77, 23, 1, 99 -> total 200 words (header 24 bytes with 4-byte padding)
+    let b4: Vec<u8> = Vec.filled<u8>(24u64 + 200u64 * 8u64, 0u8)
+    b4.put_u32_le(0u64, 3u32) // 4 segments
+    b4.put_u32_le(4u64, 77u32)
+    b4.put_u32_le(8u64, 23u32)
+    b4.put_u32_le(12u64, 1u32)
+    b4.put_u32_le(16u64, 99u32)
+    b4.put_u32_le(20u64, 0u32) // padding
+    b4[24u64 + 101u64 * 8u64] = 0x77u8 // first byte of segment 3
+    let v4: MessageView = read_message_from_flat_slice(b4.view_of(), ReaderOptions.default())?
+    assert v4.segment_count() == 4u64
+    assert v4.size_in_words() == 200u64
+    assert v4.segment_bytes(0u32)?.len() == 77u64 * 8u64
+    assert v4.segment_bytes(1u32)?.len() == 23u64 * 8u64
+    assert v4.segment_bytes(2u32)?.len() == 8u64
+    assert v4.segment_bytes(3u32)?.len() == 99u64 * 8u64
+    assert v4.segment_bytes(3u32)?[0u64] == 0x77u8
+}
+
+test "framing: upstream no_alloc_buffer_segments & message_size_in_words" {
+    // Upstream `no_alloc_buffer_segments_from_buffer`
+    let buf: Vec<u8> = [
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8,
+        0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x42u8, 0x00u8, 0x00u8, 0x00u8,
+        97u8, 98u8, 99u8, 100u8, 101u8, 102u8, 103u8, 0u8,
+    ]
+    let v: MessageView = read_message_from_flat_slice(buf.view_of(), ReaderOptions.default())?
+    let lim: ReadLimiter = v.new_limiter()
+    assert v.root_text_str(mut lim)? == "abcdefg"
+
+    // Upstream `message_size_in_words` ("Hello, World!" -> 3 payload words, 32 framed bytes)
+    let m: MessageBuilder = MessageBuilder.new()
+    m.set_root_text("Hello, World!")?
+    assert m.total_words() == 3u64
+    assert compute_serialized_size_in_words(m) == 4u64
+    let framed: Vec<u8> = write_message_to_bytes(m)
+    assert framed.len() == 32u64
+    let words: Vec<u64> = write_message_to_words(m)
+    assert words.len() == 4u64
+    assert std.bytes.eq(words_to_bytes(words.view_of()).view_of(), framed.view_of())
+
+    let v2: MessageView = read_message_from_flat_slice(framed.view_of(), ReaderOptions.default())?
+    assert v2.size_in_words() == 3u64
+    let lim2: ReadLimiter = v2.new_limiter()
+    assert v2.root_text_str(mut lim2)? == "Hello, World!"
+}
+
+test "framing: multi-message streaming and error rejection" {
+    let m1: MessageBuilder = MessageBuilder.new()
+    m1.set_root_text("first")?
+    let m2: MessageBuilder = MessageBuilder.new()
+    m2.set_root_text("second message")?
+
+    let stream: Vec<u8> = write_message_to_bytes(m1)
+    write_message_into(m2, mut stream)
+
+    let (v1, rem1) = take_message_from_flat_slice(stream.view_of(), ReaderOptions.default())?
+    let (v2, rem2) = take_message_from_flat_slice(rem1, ReaderOptions.default())?
+    assert rem2.len() == 0u64
+
+    let l1: ReadLimiter = v1.new_limiter()
+    let l2: ReadLimiter = v2.new_limiter()
+    assert v1.root_text_str(mut l1)? == "first"
+    assert v2.root_text_str(mut l2)? == "second message"
+
+    // Error cases
+    let empty_err: Result<MessageView, CapnpError> = try read_message_from_flat_slice(b"", ReaderOptions.default())
+    assert empty_err is .Err(.EmptySlice)
+
+    let short_err: Result<MessageView, CapnpError> = try read_message_from_flat_slice(b"\x00\x00\x00", ReaderOptions.default())
+    assert short_err is .Err(.MessageEndsPrematurely { .. })
+
+    // 512 segments rejected (count - 1 = 511 -> count = 512 >= MAX_SEGMENTS_COUNT)
+    let too_many: Vec<u8> = Vec.filled<u8>(16u64, 0u8)
+    too_many.put_u32_le(0u64, 511u32)
+    let tm_err: Result<MessageView, CapnpError> = try read_message_from_flat_slice(too_many.view_of(), ReaderOptions.default())
+    assert tm_err is .Err(.InvalidNumberOfSegments { count: 512u64 })
+
+    // 0xffffffff segment count - 1 -> 2^32 segments rejected without u32 wrap
+    let wrap_seg: Vec<u8> = Vec.filled<u8>(16u64, 0u8)
+    wrap_seg.put_u32_le(0u64, 0xffff_ffffu32)
+    let ws_err: Result<MessageView, CapnpError> = try read_message_from_flat_slice(wrap_seg.view_of(), ReaderOptions.default())
+    assert ws_err is .Err(.InvalidNumberOfSegments { .. })
+
+    // Exact limit (2 words) succeeds; 1-word limit is rejected at framing time with MessageTooLarge
+    let exact_ok: MessageView = read_message_from_flat_slice(stream.view_of(), ReaderOptions.new(2u64, 64u32))?
+    assert exact_ok.size_in_words() == 2u64
+    let tight: ReaderOptions = ReaderOptions.new(1u64, 64u32)
+    let big_err: Result<MessageView, CapnpError> = try read_message_from_flat_slice(stream.view_of(), tight)
+    assert big_err is .Err(.MessageTooLarge { words: 2u64, limit: 1u64 })
+
+    // Truncated body rejected
+    let trunc_err: Result<MessageView, CapnpError> = try read_message_from_flat_slice(
+        stream.view_of()[0u64..12u64],
+        ReaderOptions.default(),
+    )
+    assert trunc_err is .Err(.MessageEndsPrematurely { .. })
+}
+
+// ---------------------------------------------------------------------------
+// Official Packed Stream Compression Vectors (upstream `serialize_packed.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn check_packing_vector(unpacked: [u8], expected_packed: [u8]) fails { CapnpError } {
+    let got_packed: Vec<u8> = pack(unpacked)?
+    assert std.bytes.eq(got_packed.view_of(), expected_packed)
+
+    // Zero-alloc pack_into matches identically
+    let scratch: Vec<u8> = Vec.filled<u8>(pack_max_len(unpacked.len()) + 16u64, 0xeeu8)
+    let sm: [u8] = scratch.slice_mut(0u64, scratch.len())
+    let plen: u64 = pack_into(unpacked, mut sm)?
+    assert plen == expected_packed.len()
+    assert std.bytes.eq(scratch.view_of()[0u64..plen], expected_packed)
+
+    // Unpack matches identically
+    let got_unpacked: Vec<u8> = unpack(expected_packed, (unpacked.len() >> 3u64) + 16u64)?
+    assert std.bytes.eq(got_unpacked.view_of(), unpacked)
+
+    // Zero-alloc unpack_into & unpack_exact_into match identically
+    let out_buf: Vec<u8> = Vec.filled<u8>(unpacked.len() + 8u64, 0x55u8)
+    let om: [u8] = out_buf.slice_mut(0u64, out_buf.len())
+    let ulen: u64 = unpack_into(expected_packed, mut om)?
+    assert ulen == unpacked.len()
+    assert std.bytes.eq(out_buf.view_of()[0u64..ulen], unpacked)
+
+    let exact_buf: Vec<u8> = Vec.filled<u8>(unpacked.len(), 0x55u8)
+    let em: [u8] = exact_buf.slice_mut(0u64, exact_buf.len())
+    let consumed: u64 = unpack_exact_into(expected_packed, mut em)?
+    assert consumed == expected_packed.len()
+    assert std.bytes.eq(exact_buf.view_of(), unpacked)
+}
+
+test "packed: all upstream serialize_packed.rs simple_packing byte-exact vectors" {
+    check_packing_vector(b"", b"")?
+    check_packing_vector([0u8; 8], [0u8, 0u8])?
+    check_packing_vector([0u8, 0u8, 12u8, 0u8, 0u8, 34u8, 0u8, 0u8], [0x24u8, 12u8, 34u8])?
+    check_packing_vector(
+        [1u8, 3u8, 2u8, 4u8, 5u8, 7u8, 6u8, 8u8],
+        [0xffu8, 1u8, 3u8, 2u8, 4u8, 5u8, 7u8, 6u8, 8u8, 0u8],
+    )?
+    check_packing_vector(
+        [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 3u8, 2u8, 4u8, 5u8, 7u8, 6u8, 8u8],
+        [0u8, 0u8, 0xffu8, 1u8, 3u8, 2u8, 4u8, 5u8, 7u8, 6u8, 8u8, 0u8],
+    )?
+    check_packing_vector(
+        [0u8, 0u8, 12u8, 0u8, 0u8, 34u8, 0u8, 0u8, 1u8, 3u8, 2u8, 4u8, 5u8, 7u8, 6u8, 8u8],
+        [0x24u8, 12u8, 34u8, 0xffu8, 1u8, 3u8, 2u8, 4u8, 5u8, 7u8, 6u8, 8u8, 0u8],
+    )?
+    check_packing_vector(
+        [1u8, 3u8, 2u8, 4u8, 5u8, 7u8, 6u8, 8u8, 8u8, 6u8, 7u8, 4u8, 5u8, 2u8, 3u8, 1u8],
+        [0xffu8, 1u8, 3u8, 2u8, 4u8, 5u8, 7u8, 6u8, 8u8, 1u8, 8u8, 6u8, 7u8, 4u8, 5u8, 2u8, 3u8, 1u8],
+    )?
+
+    // 4 literal words + 1 sparse word
+    check_packing_vector(
+        [
+            1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+            1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+            1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+            1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+            0u8, 2u8, 4u8, 0u8, 9u8, 0u8, 5u8, 1u8,
+        ],
+        [
+            0xffu8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 3u8,
+            1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+            1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+            1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+            0xd6u8, 2u8, 4u8, 9u8, 5u8, 1u8,
+        ],
+    )?
+
+    // 0xFF literal run continues through a word containing only 1 zero byte!
+    check_packing_vector(
+        [
+            1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+            1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+            6u8, 2u8, 4u8, 3u8, 9u8, 0u8, 5u8, 1u8,
+            1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+            0u8, 2u8, 4u8, 0u8, 9u8, 0u8, 5u8, 1u8,
+        ],
+        [
+            0xffu8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 3u8,
+            1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+            6u8, 2u8, 4u8, 3u8, 9u8, 0u8, 5u8, 1u8,
+            1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+            0xd6u8, 2u8, 4u8, 9u8, 5u8, 1u8,
+        ],
+    )?
+
+    // Mixed sparse + 3 zero words + sparse
+    check_packing_vector(
+        [
+            8u8, 0u8, 100u8, 6u8, 0u8, 1u8, 1u8, 2u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 1u8, 0u8, 2u8, 0u8, 3u8, 1u8,
+        ],
+        [0xedu8, 8u8, 100u8, 6u8, 1u8, 1u8, 2u8, 0u8, 2u8, 0xd4u8, 1u8, 2u8, 3u8, 1u8],
+    )?
+
+    // Zero runs: 1, 2, 3, and 258 words (> 256 splits into [0, 255, 0, 1])
+    check_packing_vector([0u8; 16], [0u8, 1u8])?
+    check_packing_vector([0u8; 24], [0u8, 2u8])?
+    let z258: Vec<u8> = Vec.filled<u8>(258u64 * 8u64, 0u8)
+    check_packing_vector(z258.view_of(), [0u8, 255u8, 0u8, 1u8])?
+}
+
+test "packed: exhaustive all 256 tag bytes (0x00..=0xFF) + truncated input errors" {
+    for tag_u64 in 0u64..256u64 {
+        let tag: u8 = tag_u64.to_u8()
+        let packed: Vec<u8> = [tag]
+        let expected: Vec<u8> = Vec.filled<u8>(8u64, 0u8)
+        for bit in 0u64..8u64 {
+            if (tag & (1u8 << bit.to_u8())) != 0u8 {
+                let v: u8 = (bit + 1u64).to_u8()
+                expected[bit] = v
+                packed.push(v)
+            }
+        }
+        if tag == 0u8 {
+            packed.push(2u8)
+            for _ in 0u64..16u64 { expected.push(0u8) }
+        } else if tag == 0xffu8 {
+            packed.push(2u8)
+            for k in 1u64..17u64 {
+                packed.push(k.to_u8())
+                expected.push(k.to_u8())
+            }
+        }
+        let got: Vec<u8> = unpack(packed.view_of(), 16u64)?
+        assert std.bytes.eq(got.view_of(), expected.view_of())
+    }
+
+    // Truncated at every prefix of a literal run (upstream `truncated_literal_run_across_refills`)
+    let lit_run: Vec<u8> = [
+        0xffu8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 1u8,
+        9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+    ]
+    for end in 1u64..lit_run.len() {
+        let r: Result<Vec<u8>, CapnpError> = try unpack(lit_run.view_of()[0u64..end], 16u64)
+        assert r == .Err(.PrematureEndOfPackedInput)
+    }
+
+    // Zip-bomb protection: 256 zero words in 2 bytes rejected when max_words = 100
+    let bomb: Vec<u8> = [0x00u8, 0xffu8]
+    let bomb_err: Result<Vec<u8>, CapnpError> = try unpack(bomb.view_of(), 100u64)
+    assert bomb_err == .Err(.MessageTooLarge { words: 256u64, limit: 100u64 })
+
+    // Run overflowing exact output buffer boundary rejected with PackedRunOverflow
+    let out8: Vec<u8> = Vec.filled<u8>(8u64, 0u8)
+    let om8: [u8] = out8.slice_mut(0u64, 8u64)
+    let ovf_err: Result<u64, CapnpError> = try unpack_exact_into([0x00u8, 0x05u8], mut om8)
+    assert ovf_err == .Err(.PackedRunOverflow)
+}
+
+test "packed: read_packed_message & multi-message stream + header/body zero-run boundary" {
+    let m1: MessageBuilder = MessageBuilder.new_fixed(3u32)
+    let r1: StructBuilder = m1.init_root_struct(StructSize.new(1u16, 1u16))?
+    r1.set_u64(mut m1, 0u64, 0xdead_beef_cafe_babeu64, 0u64)?
+    r1.set_text(mut m1, 0u64, "packed multi-segment payload!")?
+    assert m1.segment_count() >= 2u64
+
+    let m2: MessageBuilder = MessageBuilder.new()
+    m2.set_root_text("second packed message")?
+
+    let p1: Vec<u8> = write_packed_message(m1)?
+    let p2: Vec<u8> = write_packed_message(m2)?
+    let combined: Vec<u8> = p1.clone()
+    combined.push_bytes(p2.view_of())
+
+    let (om1, rest1) = take_packed_message(combined.view_of(), ReaderOptions.default())?
+    let (om2, rest2) = take_packed_message(rest1, ReaderOptions.default())?
+    assert rest2.len() == 0u64
+
+    let v1: MessageView = om1.view()
+    let lim1: ReadLimiter = v1.new_limiter()
+    let rs1: StructReader = v1.root_struct(mut lim1)?
+    assert rs1.get_u64(0u64, 0u64) == 0xdead_beef_cafe_babeu64
+    assert rs1.get_text_str(0u64, mut lim1)? == "packed multi-segment payload!"
+
+    let v2: MessageView = om2.view()
+    let lim2: ReadLimiter = v2.new_limiter()
+    assert v2.root_text_str(mut lim2)? == "second packed message"
+
+    // Header/body zero-run spanning boundary: 2 segments, seg0 = 1 zero word (null root), seg1 = 0 words
+    // Header words: [1, 0, 0, 0, 1, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0]
+    // Body word 0:  [0, 0, 0, 0, 0, 0, 0, 0]
+    // Packing the entire framed message merges header word 1 and body word 0 into a single [0x00, 0x01] run!
+    let span_raw: Vec<u8> = [
+        1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    let span_packed: Vec<u8> = pack(span_raw.view_of())?
+    let om_span: OwnedMessage = read_packed_message(span_packed.view_of(), ReaderOptions.default())?
+    assert om_span.segment_count() == 2u64
+    assert om_span.size_in_words() == 1u64
+    let v_span: MessageView = om_span.view()
+    let l_span: ReadLimiter = v_span.new_limiter()
+    assert v_span.root_pointer(mut l_span)?.is_null()
+}

@@ -1,0 +1,591 @@
+/// Comprehensive tests for Cap'n Proto pointers, `StructReader`/`ListReader`,
+/// multi-segment `MessageBuilder`, XOR default schema evolution, far/double-far pointers,
+/// deep subtree copying, upstream OOB/amplification security regressions, and
+/// `@budget(max_heap_allocs: 0)` zero-allocation multi-segment reading proofs.
+namespace capnp
+
+// ---------------------------------------------------------------------------
+// Zero-allocation @budget(max_heap_allocs: 0) multi-segment read proof
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_read_complex_multisegment(framed: [u8]) -> bool fails { CapnpError } {
+    let msg: MessageView = read_message_from_flat_slice(framed, ReaderOptions.default())?
+    if msg.segment_count() < 3u64 { return false }
+
+    let lim: ReadLimiter = msg.new_limiter()
+    let root: StructReader = msg.root_struct(mut lim)?
+
+    // Primitive fields with XOR defaults & schema evolution (out-of-bounds slots return defaults)
+    if !root.get_bool(0u64, false) { return false }
+    if root.get_bool(1u64, true) != false { return false }
+    if root.get_u32(1u64, 42u32) != 1337u32 { return false }
+    if root.get_i64(1u64, -99i64) != -1234567890123i64 { return false }
+    if root.get_f64(2u64, 2.5) != 3.141592653589793 { return false }
+    if root.get_u64(99u64, 777u64) != 777u64 { return false }
+
+    // Zero-copy UTF-8 validated Text & raw Data across far pointers
+    let title: [u8] = root.get_text(0u64, mut lim)?
+    if !std.bytes.eq(title, b"Cap'n Proto Zero-Copy!") { return false }
+    let payload: [u8] = root.get_data(1u64, mut lim)?
+    if !std.bytes.eq(payload, b"\x00\xff\xfe\x80\x01\x02") { return false }
+
+    // InlineComposite struct list residing in another segment
+    let items: ListReader = root.get_struct_list(2u64, mut lim)?
+    if items.len() != 3u32 { return false }
+    let e0: StructReader = items.get_struct(0u32)?
+    let e1: StructReader = items.get_struct(1u32)?
+    let e2: StructReader = items.get_struct(2u32)?
+    if e0.get_u32(0u64, 0u32) != 10u32 { return false }
+    if !std.bytes.eq(e1.get_text(0u64, mut lim)?, b"item-one") { return false }
+    if e2.get_u32(0u64, 0u32) != 30u32 { return false }
+
+    // Bit list & nested struct
+    let bits: ListReader = root.get_list(3u64, .Bit, mut lim)?
+    if bits.len() != 5u32 || !bits.get_bool(0u32)? || bits.get_bool(1u32)? || !bits.get_bool(4u32)? {
+        return false
+    }
+    let child: StructReader = root.get_struct(4u64, mut lim)?
+    if child.get_u16(0u64, 5u16) != 65000u16 { return false }
+
+    // Null & out-of-range pointer checks
+    if !root.is_null(5u64) || !root.is_null(50u64) { return false }
+
+    // Total size traversal also allocates 0 heap memory
+    let lim2: ReadLimiter = msg.new_limiter()
+    let sz: MessageSize = msg.total_size(mut lim2)?
+    sz.word_count > 10u64 && sz.cap_count == 0u32
+}
+
+test "reader: zero-allocation multi-segment structs, lists, Text, and Data (@budget(max_heap_allocs: 0))" {
+    // Force multi-segment allocation (4 words/segment) so children spill across segments via Far pointers!
+    let m: MessageBuilder = MessageBuilder.new_fixed(4u32)
+    let root: StructBuilder = m.init_root_struct(StructSize.new(3u16, 6u16))?
+    root.set_bool(mut m, 0u64, true)?
+    root.set_bool_with_default(mut m, 1u64, false, .True)?
+    root.set_u32(mut m, 1u64, 1337u32, 42u32)?
+    root.set_i64(mut m, 1u64, -1234567890123i64, -99i64)?
+    root.set_f64(mut m, 2u64, 3.141592653589793, 2.5)?
+
+    root.set_text(mut m, 0u64, "Cap'n Proto Zero-Copy!")?
+    root.set_data(mut m, 1u64, b"\x00\xff\xfe\x80\x01\x02")?
+
+    let items: ListBuilder = root.init_struct_list(mut m, 2u64, 3u32, StructSize.new(1u16, 1u16))?
+    items.get_struct(0u32)?.set_u32(mut m, 0u64, 10u32, 0u32)?
+    let s1: StructBuilder = items.get_struct(1u32)?
+    s1.set_u32(mut m, 0u64, 20u32, 0u32)?
+    s1.set_text(mut m, 0u64, "item-one")?
+    items.get_struct(2u32)?.set_u32(mut m, 0u64, 30u32, 0u32)?
+
+    let bits: ListBuilder = root.init_list(mut m, 3u64, .Bit, 5u32)?
+    bits.set_bool(mut m, 0u32, true)?
+    bits.set_bool(mut m, 1u32, false)?
+    bits.set_bool(mut m, 4u32, true)?
+
+    let child: StructBuilder = root.init_struct(mut m, 4u64, StructSize.new(1u16, 0u16))?
+    child.set_u16(mut m, 0u64, 65000u16, 5u16)?
+
+    assert m.segment_count() >= 3u64
+    let framed: Vec<u8> = write_message_to_bytes(m)
+    assert zero_alloc_read_complex_multisegment(framed.view_of())?
+}
+
+// ---------------------------------------------------------------------------
+// Upstream `layout_test.rs` Exact Binary Vectors
+// ---------------------------------------------------------------------------
+
+test "layout: upstream simple_raw_data_struct & bool_list & total_size vectors" {
+    // 1. simple_raw_data_struct
+    let raw1: Vec<u8> = words_to_bytes([
+        word(0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8),
+        word(0x01u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xabu8, 0xcdu8, 0xefu8),
+    ])
+    let mv1: MessageView = MessageView.from_single_segment(raw1.view_of(), ReaderOptions.default())?
+    let l1: ReadLimiter = mv1.new_limiter()
+    let sr: StructReader = mv1.root_struct(mut l1)?
+    assert sr.get_u64(0u64, 0u64) == 0xefcdab8967452301u64
+    assert sr.get_u64(1u64, 0u64) == 0u64
+    assert sr.get_u32(0u64, 0u32) == 0x67452301u32
+    assert sr.get_u32(1u64, 0u32) == 0xefcdab89u32
+    assert sr.get_u32(2u64, 0u32) == 0u32
+    assert sr.get_u16(0u64, 0u16) == 0x2301u16
+    assert sr.get_u16(1u64, 0u16) == 0x6745u16
+    assert sr.get_u16(2u64, 0u16) == 0xab89u16
+    assert sr.get_u16(3u64, 0u16) == 0xefcdu16
+    assert sr.get_u16(4u64, 0u16) == 0u16
+    assert sr.get_bool(0u64, false) == true
+    assert sr.get_bool(1u64, false) == false
+    assert sr.get_bool(8u64, false) == true
+    assert sr.get_bool(9u64, false) == true
+    assert sr.get_bool(10u64, false) == false
+    assert sr.get_bool(13u64, false) == true
+    assert sr.get_bool(63u64, false) == true
+    assert sr.get_bool(64u64, false) == false
+
+    // 2. bool_list ([true, false, true, false, true, true, true, false, false, true])
+    let raw2: Vec<u8> = words_to_bytes([
+        word(0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x51u8, 0x00u8, 0x00u8, 0x00u8),
+        word(0x75u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8),
+    ])
+    let mv2: MessageView = MessageView.from_single_segment(raw2.view_of(), ReaderOptions.default())?
+    let l2: ReadLimiter = mv2.new_limiter()
+    let bl: ListReader = mv2.root_list(.Bit, mut l2)?
+    assert bl.len() == 10u32
+    assert bl.get_bool(0u32)? == true
+    assert bl.get_bool(1u32)? == false
+    assert bl.get_bool(2u32)? == true
+    assert bl.get_bool(3u32)? == false
+    assert bl.get_bool(4u32)? == true
+    assert bl.get_bool(5u32)? == true
+    assert bl.get_bool(6u32)? == true
+    assert bl.get_bool(7u32)? == false
+    assert bl.get_bool(8u32)? == false
+    assert bl.get_bool(9u32)? == true
+
+    // 3. struct_size -> 3 words
+    let raw3: Vec<u8> = words_to_bytes([
+        word(0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x02u8, 0x00u8, 0x01u8, 0x00u8),
+        0u64, 0u64, 0u64,
+    ])
+    let mv3: MessageView = MessageView.from_single_segment(raw3.view_of(), ReaderOptions.default())?
+    let l3: ReadLimiter = mv3.new_limiter()
+    assert mv3.total_size(mut l3)?.word_count == 3u64
+
+    // 4. struct_list_size -> tag says 1 element of 1 word => 2 words (not 4 claimed by pointer!)
+    let raw4: Vec<u8> = words_to_bytes([
+        word(0x01u8, 0u8, 0u8, 0u8, 0x1fu8, 0u8, 0u8, 0u8),
+        word(0x04u8, 0u8, 0u8, 0u8, 0x01u8, 0u8, 0u8, 0u8),
+        0u64, 0u64, 0u64,
+    ])
+    let mv4: MessageView = MessageView.from_single_segment(raw4.view_of(), ReaderOptions.default())?
+    let l4: ReadLimiter = mv4.new_limiter()
+    assert mv4.total_size(mut l4)?.word_count == 2u64
+
+    // 5. empty_struct_list_size -> 2 words
+    let raw5: Vec<u8> = words_to_bytes([
+        word(0x00u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x01u8, 0u8),
+        word(0x01u8, 0u8, 0u8, 0u8, 0x07u8, 0u8, 0u8, 0u8),
+        0u64,
+    ])
+    let mv5: MessageView = MessageView.from_single_segment(raw5.view_of(), ReaderOptions.default())?
+    let l5: ReadLimiter = mv5.new_limiter()
+    assert mv5.total_size(mut l5)?.word_count == 2u64
+
+    // 6. root_requires_an_allocated_word (0-word segment 0 fails)
+    let mv0: MessageView = MessageView.from_single_segment(b"", ReaderOptions.default())?
+    let l0: ReadLimiter = mv0.new_limiter()
+    let r0: Result<PointerReader, CapnpError> = try mv0.root_pointer(mut l0)
+    assert r0 is .Err(.OutOfBoundsPointer)
+}
+
+// ---------------------------------------------------------------------------
+// All 8 ElementSizes, All 4 PointerKinds, XOR Defaults & Schema Evolution
+// ---------------------------------------------------------------------------
+
+test "wire: all 8 ElementSizes (Empty..InlineComposite) and Capability pointers" {
+    let m: MessageBuilder = MessageBuilder.new()
+    let root: StructBuilder = m.init_root_struct(StructSize.new(0u16, 9u16))?
+
+    // 0: Empty (Void list of 7 elements)
+    let _ = root.init_list(mut m, 0u64, .Empty, 7u32)?
+    // 1: Bit list (11 booleans)
+    let lb: ListBuilder = root.init_list(mut m, 1u64, .Bit, 11u32)?
+    lb.set_bool(mut m, 0u32, true)?
+    lb.set_bool(mut m, 7u32, true)?
+    lb.set_bool(mut m, 10u32, true)?
+    // 2: Byte list
+    let lu8: ListBuilder = root.init_list(mut m, 2u64, .Byte, 3u32)?
+    lu8.set_u8(mut m, 0u32, 1u8)?
+    lu8.set_i8(mut m, 1u32, -5i8)?
+    lu8.set_u8(mut m, 2u32, 255u8)?
+    // 3: TwoBytes list
+    let lu16: ListBuilder = root.init_list(mut m, 3u64, .TwoBytes, 2u32)?
+    lu16.set_u16(mut m, 0u32, 0x1234u16)?
+    lu16.set_i16(mut m, 1u32, -32000i16)?
+    // 4: FourBytes list
+    let lu32: ListBuilder = root.init_list(mut m, 4u64, .FourBytes, 2u32)?
+    lu32.set_i32(mut m, 0u32, -1_000_000i32)?
+    lu32.set_f32(mut m, 1u32, 12.5f32)?
+    // 5: EightBytesNonPointer list
+    let lu64: ListBuilder = root.init_list(mut m, 5u64, .EightBytesNonPointer, 2u32)?
+    lu64.set_u64(mut m, 0u32, 0x0123_4567_89ab_cdefu64)?
+    lu64.set_f64(mut m, 1u32, -0.125)?
+    // 6: EightBytesPointer list (list of Text)
+    let lptr: ListBuilder = root.init_list(mut m, 6u64, .EightBytesPointer, 2u32)?
+    lptr.set_text(mut m, 0u32, "alpha")?
+    lptr.set_text(mut m, 1u32, "beta")?
+    // 7: InlineComposite struct list
+    let lcomp: ListBuilder = root.init_struct_list(mut m, 7u64, 2u32, StructSize.new(1u16, 1u16))?
+    lcomp.get_struct(0u32)?.set_u64(mut m, 0u64, 111u64, 0u64)?
+    lcomp.get_struct(0u32)?.set_text(mut m, 0u64, "zero")?
+    lcomp.get_struct(1u32)?.set_u64(mut m, 0u64, 222u64, 0u64)?
+    lcomp.get_struct(1u32)?.set_text(mut m, 0u64, "one")?
+    // 8: Capability pointer
+    root.set_capability(mut m, 8u64, 42u32)?
+
+    let bytes: Vec<u8> = write_message_to_bytes(m)
+    let mv: MessageView = read_message_from_flat_slice(bytes.view_of(), ReaderOptions.default())?
+    let lim: ReadLimiter = mv.new_limiter()
+    let sr: StructReader = mv.root_struct(mut lim)?
+
+    assert sr.get_list(0u64, .Empty, mut lim)?.len() == 7u32
+    let rb: ListReader = sr.get_list(1u64, .Bit, mut lim)?
+    assert rb.len() == 11u32 && rb.get_bool(0u32)? && !rb.get_bool(1u32)? && rb.get_bool(7u32)? && rb.get_bool(10u32)?
+
+    let r8: ListReader = sr.get_list(2u64, .Byte, mut lim)?
+    assert r8.get_u8(0u32)? == 1u8 && r8.get_i8(1u32)? == -5i8 && r8.get_u8(2u32)? == 255u8
+
+    let r16: ListReader = sr.get_list(3u64, .TwoBytes, mut lim)?
+    assert r16.get_u16(0u32)? == 0x1234u16 && r16.get_i16(1u32)? == -32000i16
+
+    let r32: ListReader = sr.get_list(4u64, .FourBytes, mut lim)?
+    assert r32.get_i32(0u32)? == -1_000_000i32 && r32.get_f32(1u32)? == 12.5f32
+
+    let r64: ListReader = sr.get_list(5u64, .EightBytesNonPointer, mut lim)?
+    assert r64.get_u64(0u32)? == 0x0123_4567_89ab_cdefu64 && r64.get_f64(1u32)? == -0.125
+
+    let rp: ListReader = sr.get_list(6u64, .EightBytesPointer, mut lim)?
+    assert rp.get_text_str(0u32, mut lim)? == "alpha" && rp.get_text_str(1u32, mut lim)? == "beta"
+
+    let rc: ListReader = sr.get_struct_list(7u64, mut lim)?
+    assert rc.len() == 2u32
+    assert rc.get_struct(0u32)?.get_u64(0u64, 0u64) == 111u64
+    assert rc.get_struct(0u32)?.get_text_str(0u64, mut lim)? == "zero"
+    assert rc.get_struct(1u32)?.get_u64(0u64, 0u64) == 222u64
+    assert rc.get_struct(1u32)?.get_text_str(0u64, mut lim)? == "one"
+
+    // Struct list upgraded-view as pointer list (`struct_list_as_pointer_list_builder.rs`)
+    let rc_as_ptr: ListReader = sr.get_list(7u64, .EightBytesPointer, mut lim)?
+    assert rc_as_ptr.get_text_str(0u32, mut lim)? == "zero"
+    assert rc_as_ptr.get_text_str(1u32, mut lim)? == "one"
+
+    // Capability pointer
+    assert sr.get_capability(8u64)? == 42u32
+    let lim_sz: ReadLimiter = mv.new_limiter()
+    assert mv.total_size(mut lim_sz)?.cap_count == 1u32
+
+    // Unknown pointer type (kind=Capability with non-zero bits 2..31) rejected
+    let bad_cap: Vec<u8> = words_to_bytes([word(0x07u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8)])
+    let mv_bc: MessageView = MessageView.from_single_segment(bad_cap.view_of(), ReaderOptions.default())?
+    let l_bc: ReadLimiter = mv_bc.new_limiter()
+    let cap_err: Result<u32, CapnpError> = try mv_bc.root_pointer(mut l_bc)?.get_capability()
+    assert cap_err == .Err(.UnknownPointerType)
+}
+
+test "wire: XOR defaults, schema evolution, and empty struct pointer encoding" {
+    // v1 writer writes a small 1-word struct using XOR default values.
+    // When value == default, the wire bits must be ALL ZERO!
+    let m: MessageBuilder = MessageBuilder.new()
+    let v1: StructBuilder = m.init_root_struct(StructSize.new(1u16, 1u16))?
+    v1.set_bool_with_default(mut m, 0u64, true, .True)?       // == default -> 0 on wire
+    v1.set_u8(mut m, 1u64, 0x5au8, 0x5au8)?                   // == default -> 0 on wire
+    v1.set_u16(mut m, 1u64, 1234u16, 1234u16)?                // == default -> 0 on wire
+    v1.set_i32(mut m, 1u64, -777i32, -777i32)?                // == default -> 0 on wire
+    let empty_sub: StructBuilder = v1.init_struct(mut m, 0u64, StructSize.new(0u16, 0u16))?
+    assert empty_sub.data_words() == 0u16 && empty_sub.pointer_count() == 0u16
+
+    let bytes: Vec<u8> = write_message_to_bytes(m)
+    let mv: MessageView = read_message_from_flat_slice(bytes.view_of(), ReaderOptions.default())?
+    let lim: ReadLimiter = mv.new_limiter()
+    let r: StructReader = mv.root_struct(mut lim)?
+
+    // Data word 0 is completely zero on the wire!
+    assert std.bytes.load_u64_le(r.data_bytes(), 0u64) == 0u64
+    // Yet v2 reader recovers all XOR defaults for both in-bounds AND out-of-bounds new fields!
+    assert r.get_bool(0u64, true) == true
+    assert r.get_u8(1u64, 0x5au8) == 0x5au8
+    assert r.get_u16(1u64, 1234u16) == 1234u16
+    assert r.get_i32(1u64, -777i32) == -777i32
+    // New v2 fields beyond data_words=1 return their schema defaults:
+    assert r.get_u64(1u64, 999_999u64) == 999_999u64
+    assert r.get_f32(4u64, -1.5f32) == -1.5f32
+    assert r.get_f64(2u64, 2.718281828) == 2.718281828
+    assert r.get_bool(128u64, true) == true
+    // Empty struct pointer is non-null (`0xffff_fffc`)!
+    assert !r.is_null(0u64)
+    assert r.get_pointer(0u64).raw() == WirePointer.encode_empty_struct()
+    // Out-of-bounds pointer field returns null/empty default
+    assert r.is_null(1u64)
+    assert r.get_text_str(1u64, mut lim)? == ""
+}
+
+test "wire: double-far pointer generation on struct upgrade + deep copy_pointer" {
+    // Segment size = 3 words:
+    // Segment 0: word 0 (root ptr) + word 1 (v1 struct data) + word 2 (v1 struct ptr0) -> FULL!
+    // Wait: make segment 0 hold root ptr (word 0), v1 struct (word 1 = 0 data + 1 ptr), child text (word 2 = "hi\0") -> 3 words FULL!
+    let m: MessageBuilder = MessageBuilder.new_fixed(3u32)
+    let r1: StructBuilder = m.init_root_struct(StructSize.new(0u16, 1u16))?
+    r1.set_text(mut m, 0u64, "hi")? // 3 bytes -> 1 word at seg 0, word 2. Seg 0 is now 3/3 FULL!
+    assert m.segment_count() == 1u64
+    assert m.segment_words(0u32) == 3u32
+
+    // Now upgrade root struct to (1 data, 2 ptrs) = 3 words!
+    // Segment 0 is full, so the upgraded struct allocates in segment 1 (with 1-word far landing pad -> 4 words).
+    // Transferring `ptr0` ("hi" in full segment 0!) into segment 1 CANNOT place a 1-word landing pad in segment 0,
+    // so `builder_transfer_pointer` MUST emit a genuine Cap'n Proto DOUBLE-FAR pointer!
+    let r2: StructBuilder = m.get_or_init_root_struct(StructSize.new(1u16, 2u16))?
+    r2.set_u64(mut m, 0u64, 0xcafebabeu64, 0u64)?
+    r2.set_text(mut m, 1u64, "upgraded")?
+    assert m.segment_count() >= 2u64
+
+    // Verify wire contains a double-far pointer and reads back cleanly!
+    let framed: Vec<u8> = write_message_to_bytes(m)
+    let mv: MessageView = read_message_from_flat_slice(framed.view_of(), ReaderOptions.default())?
+    let lim: ReadLimiter = mv.new_limiter()
+    let sr: StructReader = mv.root_struct(mut lim)?
+    assert sr.get_u64(0u64, 0u64) == 0xcafebabeu64
+    let ptr0_raw: WirePointer = sr.get_pointer(0u64).raw()
+    assert ptr0_raw.kind() == .Far && ptr0_raw.far_is_double()
+    assert sr.get_text_str(0u64, mut lim)? == "hi"
+    assert sr.get_text_str(1u64, mut lim)? == "upgraded"
+
+    // Deep-copy entire multi-segment + double-far root into a brand new builder (`copy_pointer`)
+    let dst: MessageBuilder = MessageBuilder.new()
+    let lim_cp: ReadLimiter = mv.new_limiter()
+    dst.set_root_from_pointer(mv.root_pointer(mut lim_cp)?, mut lim_cp)?
+    let dst_bytes: Vec<u8> = write_message_to_bytes(dst)
+    let dst_mv: MessageView = read_message_from_flat_slice(dst_bytes.view_of(), ReaderOptions.default())?
+    let lim_d: ReadLimiter = dst_mv.new_limiter()
+    let dst_sr: StructReader = dst_mv.root_struct(mut lim_d)?
+    assert dst_sr.get_u64(0u64, 0u64) == 0xcafebabeu64
+    assert dst_sr.get_text_str(0u64, mut lim_d)? == "hi"
+    assert dst_sr.get_text_str(1u64, mut lim_d)? == "upgraded"
+
+    // Upstream `copy_struct_pointer_section`: copy a struct's pointer section as a pointer list!
+    let sec: ListReader = dst_sr.pointer_section_as_list()
+    assert sec.len() == 2u32 && sec.element_size() == .EightBytesPointer
+    let m_sec: MessageBuilder = MessageBuilder.new()
+    m_sec.root_pointer().set_list(mut m_sec, sec, mut lim_d)?
+    let sec_bytes: Vec<u8> = write_message_to_bytes(m_sec)
+    let sec_mv: MessageView = read_message_from_flat_slice(sec_bytes.view_of(), ReaderOptions.default())?
+    let l_sec: ReadLimiter = sec_mv.new_limiter()
+    let sec_list: ListReader = sec_mv.root_list(.EightBytesPointer, mut l_sec)?
+    assert sec_list.len() == 2u32
+    assert sec_list.get_text_str(0u32, mut l_sec)? == "hi"
+    assert sec_list.get_text_str(1u32, mut l_sec)? == "upgraded"
+}
+
+test "wire: Text validation (NUL terminator & UTF-8) vs raw Data" {
+    // Missing NUL terminator
+    let m1: MessageBuilder = MessageBuilder.new()
+    m1.set_root_data(b"no-nul")?
+    let b1: Vec<u8> = write_message_to_bytes(m1)
+    let v1: MessageView = read_message_from_flat_slice(b1.view_of(), ReaderOptions.default())?
+    let l1: ReadLimiter = v1.new_limiter()
+    let err_nul: Result<[u8], CapnpError> = try v1.root_text(mut l1)
+    assert err_nul == .Err(.TextNotNulTerminated)
+
+    // 0-byte Data cannot be read as Text
+    let m2: MessageBuilder = MessageBuilder.new()
+    m2.set_root_data(b"")?
+    let b2: Vec<u8> = write_message_to_bytes(m2)
+    let v2: MessageView = read_message_from_flat_slice(b2.view_of(), ReaderOptions.default())?
+    let l2: ReadLimiter = v2.new_limiter()
+    let err_empty_nul: Result<[u8], CapnpError> = try v2.root_text(mut l2)
+    assert err_empty_nul == .Err(.TextNotNulTerminated)
+
+    // Invalid UTF-8 with NUL terminator rejected as Text, accepted as Data
+    let m3: MessageBuilder = MessageBuilder.new()
+    m3.set_root_data(b"\xff\xfe\x80\x00")?
+    let b3: Vec<u8> = write_message_to_bytes(m3)
+    let v3: MessageView = read_message_from_flat_slice(b3.view_of(), ReaderOptions.default())?
+    let l3a: ReadLimiter = v3.new_limiter()
+    let err_utf8: Result<[u8], CapnpError> = try v3.root_text(mut l3a)
+    assert err_utf8 == .Err(.InvalidUtf8)
+    let l3b: ReadLimiter = v3.new_limiter()
+    assert std.bytes.eq(v3.root_data(mut l3b)?, b"\xff\xfe\x80\x00")
+
+    // Empty string "" is valid Text (1-byte list [0x00]) and valid UTF-8 with accents/emoji
+    let m4: MessageBuilder = MessageBuilder.new()
+    let r4: StructBuilder = m4.init_root_struct(StructSize.new(0u16, 2u16))?
+    r4.set_text(mut m4, 0u64, "")?
+    r4.set_text(mut m4, 1u64, "Olá, Cap'n Proto! 🚀")?
+    let b4: Vec<u8> = write_message_to_bytes(m4)
+    let v4: MessageView = read_message_from_flat_slice(b4.view_of(), ReaderOptions.default())?
+    let l4: ReadLimiter = v4.new_limiter()
+    let sr4: StructReader = v4.root_struct(mut l4)?
+    assert sr4.get_text_str(0u64, mut l4)? == ""
+    assert sr4.get_text_str(1u64, mut l4)? == "Olá, Cap'n Proto! 🚀"
+}
+
+// ---------------------------------------------------------------------------
+// Upstream Security & Out-Of-Bounds Regressions (`capnp/tests/*.rs`)
+// ---------------------------------------------------------------------------
+
+test "security: upstream OOB regressions (double_far, far, inline_composite, negative_offset, overflow)" {
+    // 1. double_far_oob.rs
+    let s_dfoob: Vec<u8> = words_to_bytes([
+        word(0x0eu8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8),
+        word(0xfau8, 0xffu8, 0xffu8, 0xffu8, 0u8, 0u8, 0u8, 0u8),
+        word(0x01u8, 0u8, 0u8, 0u8, 0x0fu8, 0u8, 0u8, 0u8),
+    ])
+    let mv_df: MessageView = MessageView.from_single_segment(s_dfoob.view_of(), ReaderOptions.default())?
+    let l_df: ReadLimiter = mv_df.new_limiter()
+    let r_df: Result<ListReader, CapnpError> = try mv_df.root_list(.Byte, mut l_df)
+    assert r_df is .Err(.OutOfBoundsPointer)
+
+    // 2. far_pointer_oob.rs
+    let s_foob: Vec<u8> = words_to_bytes([
+        word(0xfau8, 0xffu8, 0xffu8, 0xffu8, 0u8, 0u8, 0u8, 0u8),
+        0u64,
+    ])
+    let mv_f: MessageView = MessageView.from_single_segment(s_foob.view_of(), ReaderOptions.default())?
+    let l_f: ReadLimiter = mv_f.new_limiter()
+    let r_f: Result<MessageSize, CapnpError> = try mv_f.total_size(mut l_f)
+    assert r_f == .Err(.OutOfBoundsPointer)
+
+    // 3. inline_composite_tag_oob.rs
+    let s_ic_oob: Vec<u8> = words_to_bytes([
+        word(0x01u8, 0u8, 0u8, 0u8, 0x07u8, 0u8, 0u8, 0u8),
+    ])
+    let mv_ic: MessageView = MessageView.from_single_segment(s_ic_oob.view_of(), ReaderOptions.default())?
+    let l_ic: ReadLimiter = mv_ic.new_limiter()
+    let r_ic: Result<ListReader, CapnpError> = try mv_ic.root_list(.Byte, mut l_ic)
+    assert r_ic is .Err(.OutOfBoundsPointer)
+
+    // 4. inline_composite_word_count_overflow.rs (with unlimited traversal limit!)
+    let s_ic_ovf: Vec<u8> = words_to_bytes([
+        word(0x01u8, 0u8, 0u8, 0u8, 0xffu8, 0xffu8, 0xffu8, 0xffu8),
+        word(0x08u8, 0u8, 0u8, 0u8, 0x01u8, 0u8, 0u8, 0u8),
+    ])
+    let mv_ovf: MessageView = MessageView.from_single_segment(s_ic_ovf.view_of(), ReaderOptions.unlimited())?
+    let l_ovf: ReadLimiter = mv_ovf.new_limiter()
+    let r_ovf: Result<ListReader, CapnpError> = try mv_ovf.root_list(.EightBytesNonPointer, mut l_ovf)
+    assert r_ovf is .Err(.OutOfBoundsPointer)
+
+    // 5. negative_pointer_offset.rs
+    let s_neg: Vec<u8> = words_to_bytes([
+        word(0x00u8, 0x00u8, 0x6du8, 0x97u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8),
+        word(0x00u8, 0x00u8, 0x6du8, 0x6du8, 0x6du8, 0x6du8, 0xffu8, 0x00u8),
+    ])
+    let mv_neg: MessageView = MessageView.from_single_segment(s_neg.view_of(), ReaderOptions.default())?
+    let l_neg: ReadLimiter = mv_neg.new_limiter()
+    let r_neg: Result<MessageSize, CapnpError> = try mv_neg.total_size(mut l_neg)
+    assert r_neg == .Err(.OutOfBoundsPointer)
+
+    // 6. check_offset_overflow.rs
+    let s_co: Vec<u8> = words_to_bytes([
+        word(0xfcu8, 0xffu8, 0xffu8, 0x7fu8, 0x01u8, 0x00u8, 0x00u8, 0x00u8),
+    ])
+    let mv_co: MessageView = MessageView.from_single_segment(s_co.view_of(), ReaderOptions.default())?
+    let l_co: ReadLimiter = mv_co.new_limiter()
+    let r_co: Result<MessageSize, CapnpError> = try mv_co.total_size(mut l_co)
+    assert r_co == .Err(.OutOfBoundsPointer)
+
+    // 7. total_size.rs (`total_size_out_of_bounds`)
+    let s_ts: Vec<u8> = words_to_bytes([
+        word(0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8),
+        word(0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8),
+    ])
+    let mv_ts: MessageView = MessageView.from_single_segment(s_ts.view_of(), ReaderOptions.default())?
+    let l_ts: ReadLimiter = mv_ts.new_limiter()
+    let r_ts: Result<MessageSize, CapnpError> = try mv_ts.total_size(mut l_ts)
+    assert r_ts == .Err(.OutOfBoundsPointer)
+
+    // 8. get_data_field_overflow.rs (`slot_idx = u64::MAX` returns default without overflow)
+    let m_df: MessageBuilder = MessageBuilder.new()
+    let _ = m_df.init_root_struct(StructSize.new(1u16, 0u16))?
+    let b_df: Vec<u8> = write_message_to_bytes(m_df)
+    let mv_gdf: MessageView = read_message_from_flat_slice(b_df.view_of(), ReaderOptions.default())?
+    let l_gdf: ReadLimiter = mv_gdf.new_limiter()
+    let sr_gdf: StructReader = mv_gdf.root_struct(mut l_gdf)?
+    assert sr_gdf.get_u64(std.u64.MAX, 123u64) == 123u64
+    assert sr_gdf.get_u32(std.u64.MAX, 456u32) == 456u32
+    assert sr_gdf.get_bool(std.u64.MAX, true) == true
+}
+
+test "security: DAG amplification attack, cyclic pointers, and void-list bombs blocked" {
+    // 1. Cyclic pointer: word 0 is struct at word 1 (0 data, 1 ptr); word 1 points to itself (offset = -1 => lo = 0xffff_fffc)
+    let cycle: Vec<u8> = words_to_bytes([
+        word(0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8),
+        word(0xfcu8, 0xffu8, 0xffu8, 0xffu8, 0x00u8, 0x00u8, 0x01u8, 0x00u8),
+    ])
+    let mv_cyc: MessageView = MessageView.from_single_segment(cycle.view_of(), ReaderOptions.new(100_000u64, 16u32))?
+    let l_cyc: ReadLimiter = mv_cyc.new_limiter()
+    let r_cyc: Result<MessageSize, CapnpError> = try mv_cyc.total_size(mut l_cyc)
+    assert r_cyc == .Err(.NestingLimitExceeded)
+
+    // 2. Billion-laughs DAG amplification: 12 levels, each struct has 2 pointers both pointing to the next level!
+    // Wire size = 1 + 12*2 + 1 = 26 words, but logical traversal visits 2^12 = 4096 nodes (> 8000 words)!
+    let levels: u64 = 12u64
+    let dag_words: Vec<u64> = Vec.with_capacity<u64>(1u64 + levels * 2u64 + 1u64)
+    // Root at word 0 -> struct at word 1 (0 data, 2 ptrs)
+    dag_words.push(WirePointer.encode_struct(0i32, StructSize.new(0u16, 2u16))?.to_u64())
+    for lvl in 0u64..levels {
+        let is_last: bool = lvl + 1u64 == levels
+        let next_sz: StructSize = if is_last { StructSize.new(1u16, 0u16) } else { StructSize.new(0u16, 2u16) }
+        // Slot 0 at word (1 + 2*lvl), target at word (1 + 2*(lvl+1)) -> offset_from_next = +1
+        dag_words.push(WirePointer.encode_struct(1i32, next_sz)?.to_u64())
+        // Slot 1 at word (2 + 2*lvl), target at word (1 + 2*(lvl+1)) -> offset_from_next = 0
+        dag_words.push(WirePointer.encode_struct(0i32, next_sz)?.to_u64())
+    }
+    dag_words.push(0xdead_beefu64) // leaf data word
+
+    let dag_bytes: Vec<u8> = words_to_bytes(dag_words.view_of())
+    let mv_dag: MessageView = MessageView.from_single_segment(dag_bytes.view_of(), ReaderOptions.new(500u64, 64u32))?
+    let l_dag: ReadLimiter = mv_dag.new_limiter()
+    let r_dag: Result<MessageSize, CapnpError> = try mv_dag.total_size(mut l_dag)
+    assert r_dag == .Err(.ReadLimitExceeded)
+
+    // 3. Void list amplification bomb: 1-word message claiming 100,000 Void elements!
+    let void_bomb: Vec<u8> = words_to_bytes([
+        WirePointer.encode_list(0i32, .Empty, 100_000u32)?.to_u64(),
+    ])
+    let mv_vb: MessageView = MessageView.from_single_segment(void_bomb.view_of(), ReaderOptions.new(1000u64, 64u32))?
+    let l_vb: ReadLimiter = mv_vb.new_limiter()
+    let r_vb: Result<ListReader, CapnpError> = try mv_vb.root_list(.Empty, mut l_vb)
+    assert r_vb is .Err(.ReadLimitExceeded)
+}
+
+test "wire: nested List(List(T)), backward pointer offset, clear_pointer zeroing, and bytes_to_words" {
+    // 1. Nested List(List(UInt32)) & List(List(Struct))
+    let m: MessageBuilder = MessageBuilder.new_fixed(4u32)
+    let root: StructBuilder = m.init_root_struct(StructSize.new(0u16, 2u16))?
+    let outer: ListBuilder = root.init_list(mut m, 0u64, .EightBytesPointer, 2u32)?
+    let row0: ListBuilder = outer.init_sub_list(mut m, 0u32, .FourBytes, 2u32)?
+    row0.set_u32(mut m, 0u32, 100u32)?
+    row0.set_u32(mut m, 1u32, 200u32)?
+    let row1: ListBuilder = outer.init_sub_struct_list(mut m, 1u32, 1u32, StructSize.new(1u16, 0u16))?
+    row1.get_struct(0u32)?.set_i64(mut m, 0u64, -42i64, 0i64)?
+
+    // Write secret text then clear_pointer -> wire bytes of the old text must be zeroed!
+    root.set_text(mut m, 1u64, "SECRET_TOKEN")?
+    root.clear_pointer(mut m, 1u64)?
+
+    let framed: Vec<u8> = write_message_to_bytes(m)
+    let words_back: Vec<u64> = bytes_to_words(framed.view_of())?
+    assert words_back.len() == framed.len() >> 3u64
+    // Ensure "SECRET" does not linger anywhere in the serialized bytes
+    assert std.bytes.find_byte(framed.view_of(), 0u64, framed.len(), 'S') == framed.len()
+
+    let mv: MessageView = read_message_from_flat_slice(framed.view_of(), ReaderOptions.default())?
+    let lim: ReadLimiter = mv.new_limiter()
+    let sr: StructReader = mv.root_struct(mut lim)?
+    assert sr.is_null(1u64)
+    let r_outer: ListReader = sr.get_list(0u64, .EightBytesPointer, mut lim)?
+    let r_row0: ListReader = r_outer.get_sub_list(0u32, .FourBytes, mut lim)?
+    assert r_row0.get_u32(0u32)? == 100u32 && r_row0.get_u32(1u32)? == 200u32
+    let r_row1: ListReader = r_outer.get_sub_list(1u32, .InlineComposite, mut lim)?
+    assert r_row1.get_struct(0u32)?.get_i64(0u64, 0i64) == -42i64
+
+    // 2. Valid negative (backward) positional pointer offset within segment:
+    // Word 0: root struct -> word 2 (offset_from_next = +1), 0 data, 1 ptr
+    // Word 1: target struct data word (0x4242)
+    // Word 2: pointer slot -> word 1 (offset_from_next = -2! target = 2 + 1 + (-2) = 1), 1 data, 0 ptr
+    let back_seg: Vec<u8> = words_to_bytes([
+        WirePointer.encode_struct(1i32, StructSize.new(0u16, 1u16))?.to_u64(),
+        0x0000_0000_0000_4242u64,
+        WirePointer.encode_struct(-2i32, StructSize.new(1u16, 0u16))?.to_u64(),
+    ])
+    let mv_back: MessageView = MessageView.from_single_segment(back_seg.view_of(), ReaderOptions.default())?
+    let l_back: ReadLimiter = mv_back.new_limiter()
+    let child_back: StructReader = mv_back.root_struct(mut l_back)?.get_struct(0u64, mut l_back)?
+    assert child_back.get_u64(0u64, 0u64) == 0x4242u64
+    // Backward pointer is valid Cap'n Proto wire format, but NOT canonical (violates preorder)!
+    assert !is_canonical_message(mv_back)?
+    let back_canon: Vec<u8> = canonicalize(mv_back)?
+    assert is_canonical(back_canon.view_of(), ReaderOptions.default())?
+    let cmv_b: MessageView = read_message_from_flat_slice(back_canon.view_of(), ReaderOptions.default())?
+    let l_cb: ReadLimiter = cmv_b.new_limiter()
+    assert cmv_b.root_struct(mut l_cb)?.get_struct(0u64, mut l_cb)?.get_u64(0u64, 0u64) == 0x4242u64
+}

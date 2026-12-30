@@ -1,0 +1,277 @@
+/// Cap'n Proto deterministic canonicalization (`canonicalize`, `canonicalize_segment`,
+/// `canonicalize_struct`) and zero-allocation canonical verification (`is_canonical`,
+/// `is_canonical_message`, `is_canonical_segment`).
+///
+/// Implements the exact canonicalization rules of the Cap'n Proto specification
+/// (`https://capnproto.org/encoding.html#canonicalization`) and `capnproto-rust`:
+/// 1. Single segment only (no far pointers, no capability pointers).
+/// 2. Strict pre-order layout with zero inter-object gaps and zero trailing unused words.
+/// 3. Struct data sections truncated to omit trailing all-zero 64-bit words; pointer sections
+///    truncated to omit trailing null pointers; empty structs encoded as `0xffff_fffc`.
+/// 4. `InlineComposite` struct lists have exact `word_count == element_count * stride` and
+///    truncated uniform struct sizes (at least one element uses the final data/pointer word).
+/// 5. Primitive & `Bit` lists have all unused padding bits in their final word zeroed.
+namespace capnp
+
+/// Zero-allocation preorder state machine for `is_canonical_segment`.
+@derive(Copy)
+priv struct CanonicalWalk {
+    segment: [u8],
+    seg_words: u64,
+    next_word: u64,
+}
+
+@inline
+priv fn walk_word(w: CanonicalWalk, idx: u64) -> u64 {
+    std.bytes.load_u64_le(w.segment, idx << 3u64)
+}
+
+@inline
+priv fn walk_ptr(w: CanonicalWalk, idx: u64) -> WirePointer {
+    WirePointer.load(w.segment, idx << 3u64)
+}
+
+@inline
+priv fn walk_check_bounds(w: CanonicalWalk, mut lim: ReadLimiter, start: u64, words: u64) fails { CapnpError } {
+    check_word_interval(w.seg_words, start, words)?
+    lim.charge(words)?
+}
+
+@inline
+priv fn walk_consume(mut w: CanonicalWalk, start: u64, words: u64) -> bool {
+    if start != w.next_word {
+        return false
+    }
+    w.next_word += words
+    true
+}
+
+@inline
+priv fn walk_no_trailing_zero_word(w: CanonicalWalk, start: u64, end: u64) -> bool {
+    start == end || walk_word(w, end - 1u64) != 0u64
+}
+
+priv fn walk_pointers(
+    mut w: CanonicalWalk,
+    mut lim: ReadLimiter,
+    start: u64,
+    end: u64,
+    nesting_limit: u32,
+) -> bool fails { CapnpError } {
+    for idx in start..end {
+        if !walk_pointer(mut w, mut lim, idx, nesting_limit)? {
+            return false
+        }
+    }
+    true
+}
+
+priv fn walk_struct_list(
+    mut w: CanonicalWalk,
+    mut lim: ReadLimiter,
+    target: u64,
+    word_count: u32,
+    nesting_limit: u32,
+) -> bool fails { CapnpError } {
+    let words_with_tag: u64 = 1u64 + word_count.to_u64()
+    walk_check_bounds(w, mut lim, target, words_with_tag)?
+    let tag: WirePointer = walk_ptr(w, target)
+    let elem_words: u32 = check_inline_composite_tag(tag, word_count)?
+    let stride: u64 = tag.struct_word_size().to_u64()
+    let count: u64 = tag.inline_composite_tag_element_count().to_u64()
+    if stride == 0u64 {
+        lim.charge(count)?
+    }
+    if !walk_consume(mut w, target, words_with_tag) || elem_words != word_count {
+        return false
+    }
+    if stride == 0u64 {
+        return true
+    }
+
+    let data_w: u64 = tag.struct_data_words().to_u64()
+    let data_truncated: bool = false
+    let ptrs_truncated: bool = false
+    for i in 0u64..count {
+        let start: u64 = target + 1u64 + i * stride
+        let ptrs: u64 = start + data_w
+        let end: u64 = start + stride
+        if walk_no_trailing_zero_word(w, start, ptrs) {
+            data_truncated = true
+        }
+        if walk_no_trailing_zero_word(w, ptrs, end) {
+            ptrs_truncated = true
+        }
+        let child_nest: u32 = if nesting_limit > 0u32 { nesting_limit - 1u32 } else { 0u32 }
+        if !walk_pointers(mut w, mut lim, ptrs, end, child_nest)? {
+            return false
+        }
+    }
+    data_truncated && ptrs_truncated
+}
+
+priv fn walk_list(
+    mut w: CanonicalWalk,
+    mut lim: ReadLimiter,
+    wire: WirePointer,
+    target: u64,
+    nesting_limit: u32,
+) -> bool fails { CapnpError } {
+    let es: ElementSize = wire.list_element_size()
+    if es == .InlineComposite {
+        return walk_struct_list(mut w, mut lim, target, wire.list_inline_composite_word_count(), nesting_limit)?
+    }
+    let count: u64 = wire.list_element_count().to_u64()
+    let bits: u64 = count * es.step_bits().to_u64()
+    let words: u64 = round_bits_up_to_words(bits)
+    walk_check_bounds(w, mut lim, target, words)?
+    if es == .Empty {
+        lim.charge(count)?
+    }
+    if !walk_consume(mut w, target, words) {
+        return false
+    }
+    if es == .EightBytesPointer {
+        return walk_pointers(mut w, mut lim, target, target + words, nesting_limit)?
+    }
+    let used_bits: u64 = bits & 63u64
+    used_bits == 0u64 || (walk_word(w, target + words - 1u64) >> used_bits) == 0u64
+}
+
+priv fn walk_pointer(
+    mut w: CanonicalWalk,
+    mut lim: ReadLimiter,
+    index: u64,
+    nesting_limit: u32,
+) -> bool fails { CapnpError } {
+    let wire: WirePointer = walk_ptr(w, index)
+    if wire.is_null() {
+        return true
+    }
+    if !wire.is_positional() {
+        return false
+    }
+    let target: u64 = checked_target_word(index, wire.offset_in_words(), w.seg_words)?
+    match wire.kind() {
+        .Struct => {
+            if nesting_limit == 0u32 {
+                fail .NestingLimitExceeded
+            }
+            let words: u64 = wire.struct_word_size().to_u64()
+            walk_check_bounds(w, mut lim, target, words)?
+            if words == 0u64 {
+                return target == index
+            }
+            if !walk_consume(mut w, target, words) {
+                return false
+            }
+            let ptrs: u64 = target + wire.struct_data_words().to_u64()
+            let end: u64 = target + words
+            let truncated: bool = walk_no_trailing_zero_word(w, target, ptrs)
+                && walk_no_trailing_zero_word(w, ptrs, end)
+            walk_pointers(mut w, mut lim, ptrs, end, nesting_limit - 1u32)? && truncated
+        },
+        .List => {
+            if nesting_limit == 0u32 {
+                fail .NestingLimitExceeded
+            }
+            walk_list(mut w, mut lim, wire, target, nesting_limit - 1u32)?
+        },
+        _ => false,
+    }
+}
+
+/// Checks whether a raw single-segment byte slice is in canonical Cap'n Proto form with
+/// **zero heap allocations**, enforcing `opts.traversal_limit_in_words` and `opts.nesting_limit`.
+pub fn is_canonical_segment(segment: [u8], opts: ReaderOptions) -> bool fails { CapnpError } {
+    let n: u64 = segment.len()
+    if (n & 7u64) != 0u64 {
+        fail .UnalignedWordLength { len: n }
+    }
+    let seg_words: u64 = n >> 3u64
+    let walk: CanonicalWalk = CanonicalWalk {
+        segment,
+        seg_words,
+        next_word: 1u64,
+    }
+    let lim: ReadLimiter = ReadLimiter.from_options(opts)
+    walk_check_bounds(walk, mut lim, 0u64, 1u64)?
+    let ok: bool = walk_pointer(mut walk, mut lim, 0u64, opts.nesting_limit)?
+    ok && walk.next_word == seg_words
+}
+
+/// Checks whether `msg` is in canonical Cap'n Proto form with **zero heap allocations**.
+/// Multi-segment messages are never canonical (returns `false`).
+pub fn is_canonical_message(msg: MessageView) -> bool fails { CapnpError } {
+    if msg.segment_count() != 1u64 {
+        return false
+    }
+    let seg0: [u8] = msg.segment_bytes(0u32)?
+    is_canonical_segment(seg0, msg.options())?
+}
+
+/// Checks whether a standard-framed Cap'n Proto message byte slice is canonical with
+/// **zero heap allocations** (rejects trailing bytes after the single segment).
+pub fn is_canonical(bytes: [u8], opts: ReaderOptions) -> bool fails { CapnpError } {
+    let (msg, rest) = take_message_from_flat_slice(bytes, opts)?
+    if rest.len() != 0u64 {
+        return false
+    }
+    is_canonical_message(msg)?
+}
+
+/// Re-packs any valid Cap'n Proto message (including multi-segment messages with far/double-far
+/// pointers, gaps, out-of-order objects, and untrimmed zero fields) into a single canonical
+/// **raw segment** (no framing header). Fails with `CannotCanonicalizeCapability` if the message
+/// contains capability pointers.
+pub fn canonicalize_segment(msg: MessageView) -> Vec<u8> fails { CapnpError } {
+    // First pass: measure reachable size (and verify bounds/limits) to size segment 0 exactly once.
+    let lim_size: ReadLimiter = msg.new_limiter()
+    let sz: MessageSize = msg.total_size(mut lim_size)?
+    if sz.cap_count > 0u32 {
+        fail .CannotCanonicalizeCapability
+    }
+    if sz.word_count >= MAX_FAR_OFFSET_WORDS.to_u64() {
+        fail .StructSizeTooLarge
+    }
+    let cap_words: u32 = (1u64 + sz.word_count).to_u32()
+    let builder: MessageBuilder = MessageBuilder.new_fixed(cap_words)
+
+    let lim_copy: ReadLimiter = msg.new_limiter()
+    let root: PointerReader = msg.root_pointer(mut lim_copy)?
+    builder_deep_copy_pointer(mut builder, 0u32, 0u32, root, mut lim_copy, true)?
+
+    let seg0: [u8] = builder.segment_bytes(0u32)
+    let out: Vec<u8> = Vec.with_capacity<u8>(seg0.len())
+    out.push_bytes(seg0)
+    out
+}
+
+/// Re-packs any valid Cap'n Proto message into a single-segment canonical **standard-framed**
+/// message (`8-byte segment table + canonical segment 0`).
+pub fn canonicalize(msg: MessageView) -> Vec<u8> fails { CapnpError } {
+    let seg0: Vec<u8> = canonicalize_segment(msg)?
+    let words: u32 = (seg0.len() >> 3u64).to_u32()
+    let out: Vec<u8> = Vec.with_capacity<u8>(BYTES_PER_WORD + seg0.len())
+    out.push_u32_le(0u32) // 1 segment (count - 1 = 0)
+    out.push_u32_le(words)
+    out.push_bytes(seg0.view_of())
+    out
+}
+
+/// Canonicalizes a standalone `StructReader` (including sub-word structs read from primitive lists)
+/// into a canonical standard-framed single-segment Cap'n Proto message.
+pub fn canonicalize_struct(s: StructReader, mut lim: ReadLimiter) -> Vec<u8> fails { CapnpError } {
+    let lim_sz: ReadLimiter = lim
+    let sz: MessageSize = s.total_size(mut lim_sz)?
+    if sz.cap_count > 0u32 {
+        fail .CannotCanonicalizeCapability
+    }
+    if sz.word_count >= MAX_FAR_OFFSET_WORDS.to_u64() {
+        fail .StructSizeTooLarge
+    }
+    let cap_words: u32 = (1u64 + sz.word_count).to_u32()
+    let builder: MessageBuilder = MessageBuilder.new_fixed(cap_words)
+    builder_set_struct_from_reader(mut builder, 0u32, 0u32, s, mut lim, true)?
+    write_message_to_bytes(builder)
+}

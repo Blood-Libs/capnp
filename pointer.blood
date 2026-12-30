@@ -1,0 +1,478 @@
+/// Core Cap'n Proto wire primitives: constants, `PointerKind`, `ElementSize`,
+/// `StructSize`, `MessageSize`, and exact bit-level `WirePointer` encoding/decoding.
+///
+/// Covers all four pointer kinds of the Cap'n Proto binary specification:
+/// - `Struct` (`00`): signed 30-bit word offset, `u16` data words, `u16` pointer count
+/// - `List` (`01`): signed 30-bit word offset, 3-bit `ElementSize`, 29-bit element/word count
+/// - `Far` (`10`): 1-bit double-far flag, unsigned 29-bit target word offset, `u32` segment ID
+/// - `Capability` (`11`): reserved zero bits 2..31, `u32` capability table index
+namespace capnp
+
+/// Number of bytes in one 64-bit Cap'n Proto word.
+pub const BYTES_PER_WORD: u64 = 8u64
+
+/// Number of bits in one 64-bit Cap'n Proto word.
+pub const BITS_PER_WORD: u64 = 64u64
+
+/// Number of bits in one byte.
+pub const BITS_PER_BYTE: u64 = 8u64
+
+/// Maximum number of segments allowed in a single framed message (matching `capnproto-rust`).
+pub const MAX_SEGMENTS_COUNT: u64 = 512u64
+
+/// Maximum element count for a non-composite list (`2^29 - 1`).
+pub const MAX_LIST_ELEMENTS: u32 = 0x1fff_ffffu32
+
+/// Maximum body word count for an `InlineComposite` list (`2^29 - 1`).
+pub const MAX_INLINE_COMPOSITE_WORDS: u32 = 0x1fff_ffffu32
+
+/// Maximum 29-bit unsigned word offset encodable in a `Far` pointer (`2^29 - 1`).
+pub const MAX_FAR_OFFSET_WORDS: u32 = 0x1fff_ffffu32
+
+/// Minimum signed 30-bit word offset relative to the word after a positional pointer (`-2^29`).
+pub const MIN_POINTER_OFFSET: i32 = -536_870_912i32
+
+/// Maximum signed 30-bit word offset relative to the word after a positional pointer (`2^29 - 1`).
+pub const MAX_POINTER_OFFSET: i32 = 536_870_911i32
+
+/// Default traversal limit in 8-byte words (`8 Mi words` = 64 MiB), matching `capnproto-rust`.
+pub const DEFAULT_TRAVERSAL_LIMIT_WORDS: u64 = 8u64 * 1024u64 * 1024u64
+
+/// Default pointer nesting depth limit (`64`), matching `capnproto-rust`.
+pub const DEFAULT_NESTING_LIMIT: u32 = 64u32
+
+/// Wire encoding of a non-null empty struct pointer (signed offset `-1` = self, 0 data, 0 ptrs).
+pub const EMPTY_STRUCT_LO: u32 = 0xffff_fffcu32
+
+/// The four pointer kinds encoded in bits `0..=1` of a Cap'n Proto `WirePointer`.
+@derive(Copy, Eq, Show)
+pub enum PointerKind {
+    Struct,
+    List,
+    Far,
+    Capability,
+}
+
+/// Decodes a 2-bit pointer kind tag (`0..=3`).
+@inline(always)
+pub fn PointerKind.from_bits(bits: u32) -> PointerKind {
+    match bits & 3u32 {
+        0u32 => .Struct,
+        1u32 => .List,
+        2u32 => .Far,
+        _ => .Capability,
+    }
+}
+
+/// Returns the 2-bit wire tag (`0..=3`) for this pointer kind.
+@inline(always)
+pub fn PointerKind.to_bits(k: PointerKind) -> u32 {
+    match k {
+        .Struct => 0u32,
+        .List => 1u32,
+        .Far => 2u32,
+        .Capability => 3u32,
+    }
+}
+
+/// The 8 Cap'n Proto list element sizes encoded in bits `0..=2` of a list pointer's upper 32 bits.
+@derive(Copy, Eq, Show)
+pub enum ElementSize {
+    /// `0` — 0-bit void elements (`List(Void)`).
+    Empty,
+    /// `1` — 1-bit packed booleans (`List(Bool)`).
+    Bit,
+    /// `2` — 1-byte elements (`List(Int8/UInt8)`, `Text`, `Data`).
+    Byte,
+    /// `3` — 2-byte elements (`List(Int16/UInt16/Enum)`).
+    TwoBytes,
+    /// `4` — 4-byte elements (`List(Int32/UInt32/Float32)`).
+    FourBytes,
+    /// `5` — 8-byte non-pointer elements (`List(Int64/UInt64/Float64)`).
+    EightBytesNonPointer,
+    /// `6` — 8-byte pointer elements (`List(Text/Data/List/Capability)`).
+    EightBytesPointer,
+    /// `7` — inline composite struct list preceded by a 1-word tag.
+    InlineComposite,
+}
+
+/// Decodes a 3-bit element size code (`0..=7`).
+@inline(always)
+pub fn ElementSize.from_code(code: u32) -> ElementSize {
+    match code & 7u32 {
+        0u32 => .Empty,
+        1u32 => .Bit,
+        2u32 => .Byte,
+        3u32 => .TwoBytes,
+        4u32 => .FourBytes,
+        5u32 => .EightBytesNonPointer,
+        6u32 => .EightBytesPointer,
+        _ => .InlineComposite,
+    }
+}
+
+/// Returns the 3-bit wire code (`0..=7`) for this element size.
+@inline(always)
+pub fn ElementSize.to_code(s: ElementSize) -> u32 {
+    match s {
+        .Empty => 0u32,
+        .Bit => 1u32,
+        .Byte => 2u32,
+        .TwoBytes => 3u32,
+        .FourBytes => 4u32,
+        .EightBytesNonPointer => 5u32,
+        .EightBytesPointer => 6u32,
+        .InlineComposite => 7u32,
+    }
+}
+
+/// Number of data bits per element for non-composite element sizes (`0` for `Empty`, `EightBytesPointer`, `InlineComposite`).
+@inline(always)
+pub fn ElementSize.data_bits(s: ElementSize) -> u32 {
+    match s {
+        .Empty => 0u32,
+        .Bit => 1u32,
+        .Byte => 8u32,
+        .TwoBytes => 16u32,
+        .FourBytes => 32u32,
+        .EightBytesNonPointer => 64u32,
+        .EightBytesPointer => 0u32,
+        .InlineComposite => 0u32,
+    }
+}
+
+/// Number of pointers per element (`1` for `EightBytesPointer`, `0` for all other non-composite sizes).
+@inline(always)
+pub fn ElementSize.pointer_count(s: ElementSize) -> u16 {
+    match s {
+        .EightBytesPointer => 1u16,
+        _ => 0u16,
+    }
+}
+
+/// Total stride in bits per element for non-composite element sizes.
+@inline(always)
+pub fn ElementSize.step_bits(s: ElementSize) -> u32 {
+    match s {
+        .Empty => 0u32,
+        .Bit => 1u32,
+        .Byte => 8u32,
+        .TwoBytes => 16u32,
+        .FourBytes => 32u32,
+        .EightBytesNonPointer => 64u32,
+        .EightBytesPointer => 64u32,
+        .InlineComposite => 0u32,
+    }
+}
+
+/// Dimensions of a Cap'n Proto struct in 64-bit words: `data_words` data words followed by
+/// `pointer_count` pointer words.
+@derive(Copy, Eq, Show)
+pub struct StructSize {
+    pub data_words: u16,
+    pub pointer_count: u16,
+}
+
+/// Creates a `StructSize` with `data_words` 64-bit data words and `pointer_count` pointers.
+@inline(always)
+pub fn StructSize.new(data_words: u16, pointer_count: u16) -> StructSize {
+    StructSize { data_words, pointer_count }
+}
+
+/// Returns the total word size (`data_words + pointer_count`) of the struct.
+@inline(always)
+pub fn StructSize.total_words(s: StructSize) -> u32 {
+    s.data_words.to_u32() + s.pointer_count.to_u32()
+}
+
+/// Total logical size of a Cap'n Proto message or subtree (reachable words + capability count).
+@derive(Copy, Eq, Show)
+pub struct MessageSize {
+    pub word_count: u64,
+    pub cap_count: u32,
+}
+
+/// Creates a `MessageSize` with `word_count` words and `cap_count` capabilities.
+@inline(always)
+pub fn MessageSize.new(word_count: u64, cap_count: u32) -> MessageSize {
+    MessageSize { word_count, cap_count }
+}
+
+/// Adds two `MessageSize` values together.
+@inline(always)
+pub fn MessageSize.add(a: MessageSize, b: MessageSize) -> MessageSize {
+    MessageSize {
+        word_count: a.word_count + b.word_count,
+        cap_count: a.cap_count + b.cap_count,
+    }
+}
+
+/// Raw 64-bit Cap'n Proto wire pointer split into little-endian lower and upper 32-bit halves.
+@derive(Copy, Eq, Show)
+pub struct WirePointer {
+    pub lo: u32,
+    pub hi: u32,
+}
+
+/// The null wire pointer (`0x0000_0000_0000_0000`).
+@inline(always)
+pub fn WirePointer.null() -> WirePointer {
+    WirePointer { lo: 0u32, hi: 0u32 }
+}
+
+/// Decodes a `WirePointer` from its 64-bit little-endian word representation.
+@inline(always)
+pub fn WirePointer.from_u64(word: u64) -> WirePointer {
+    WirePointer {
+        lo: (word & 0xffff_ffffu64).to_u32(),
+        hi: (word >> 32u64).to_u32(),
+    }
+}
+
+/// Encodes a `WirePointer` to its 64-bit little-endian word representation.
+@inline(always)
+pub fn WirePointer.to_u64(p: WirePointer) -> u64 {
+    p.lo.to_u64() | (p.hi.to_u64() << 32u64)
+}
+
+/// Loads a `WirePointer` from `bytes` at `byte_offset` (`byte_offset + 8 <= bytes.len()`).
+@inline(always)
+pub fn WirePointer.load(bytes: [u8], byte_offset: u64) -> WirePointer {
+    WirePointer {
+        lo: std.bytes.load_u32_le(bytes, byte_offset),
+        hi: std.bytes.load_u32_le(bytes, byte_offset + 4u64),
+    }
+}
+
+/// True iff all 64 bits of the wire pointer are zero.
+@inline(always)
+pub fn WirePointer.is_null(p: WirePointer) -> bool {
+    p.lo == 0u32 && p.hi == 0u32
+}
+
+/// Returns the 2-bit `PointerKind` encoded in `p.lo & 3`.
+@inline(always)
+pub fn WirePointer.kind(p: WirePointer) -> PointerKind {
+    PointerKind.from_bits(p.lo)
+}
+
+/// True for positional pointers (`Struct` and `List`), false for `Far` and `Capability`.
+@inline(always)
+pub fn WirePointer.is_positional(p: WirePointer) -> bool {
+    (p.lo & 2u32) == 0u32
+}
+
+/// True iff `p` is a valid `Capability` pointer (kind `11` and reserved bits `2..31` all zero).
+@inline(always)
+pub fn WirePointer.is_capability(p: WirePointer) -> bool {
+    p.lo == 3u32
+}
+
+/// Signed 30-bit offset relative to the word *immediately following* this pointer.
+@inline(always)
+pub fn WirePointer.signed_offset_from_next(p: WirePointer) -> i32 {
+    p.lo.to_i32() >> 2i32
+}
+
+/// Signed word delta from *this pointer's own word* to its target (`1 + signed_offset_from_next`).
+@inline(always)
+pub fn WirePointer.offset_in_words(p: WirePointer) -> i64 {
+    1i64 + (p.lo.to_i32() >> 2i32).to_i64()
+}
+
+/// Data section length in 64-bit words for a `Struct` pointer or `InlineComposite` tag word.
+@inline(always)
+pub fn WirePointer.struct_data_words(p: WirePointer) -> u16 {
+    (p.hi & 0xffffu32).to_u16()
+}
+
+/// Pointer section length in pointers for a `Struct` pointer or `InlineComposite` tag word.
+@inline(always)
+pub fn WirePointer.struct_pointer_count(p: WirePointer) -> u16 {
+    (p.hi >> 16u32).to_u16()
+}
+
+/// `StructSize` decoded from a `Struct` pointer or `InlineComposite` tag word.
+@inline(always)
+pub fn WirePointer.struct_size(p: WirePointer) -> StructSize {
+    StructSize {
+        data_words: (p.hi & 0xffffu32).to_u16(),
+        pointer_count: (p.hi >> 16u32).to_u16(),
+    }
+}
+
+/// Total word size (`data_words + pointer_count`) for a `Struct` pointer or tag word.
+@inline(always)
+pub fn WirePointer.struct_word_size(p: WirePointer) -> u32 {
+    (p.hi & 0xffffu32) + (p.hi >> 16u32)
+}
+
+/// List element size decoded from a `List` pointer.
+@inline(always)
+pub fn WirePointer.list_element_size(p: WirePointer) -> ElementSize {
+    ElementSize.from_code(p.hi)
+}
+
+/// Element count (or body word count if `InlineComposite`) decoded from a `List` pointer.
+@inline(always)
+pub fn WirePointer.list_element_count(p: WirePointer) -> u32 {
+    p.hi >> 3u32
+}
+
+/// Body word count (excluding the tag word) for an `InlineComposite` list pointer.
+@inline(always)
+pub fn WirePointer.list_inline_composite_word_count(p: WirePointer) -> u32 {
+    p.hi >> 3u32
+}
+
+/// Unsigned 30-bit element count decoded from an `InlineComposite` tag word.
+@inline(always)
+pub fn WirePointer.inline_composite_tag_element_count(p: WirePointer) -> u32 {
+    p.lo >> 2u32
+}
+
+/// True iff a `Far` pointer points to a 2-word double-far landing pad.
+@inline(always)
+pub fn WirePointer.far_is_double(p: WirePointer) -> bool {
+    ((p.lo >> 2u32) & 1u32) != 0u32
+}
+
+/// Unsigned 29-bit target word index in the destination segment of a `Far` pointer.
+@inline(always)
+pub fn WirePointer.far_offset_words(p: WirePointer) -> u32 {
+    p.lo >> 3u32
+}
+
+/// Destination segment ID of a `Far` pointer.
+@inline(always)
+pub fn WirePointer.far_segment_id(p: WirePointer) -> u32 {
+    p.hi
+}
+
+/// Capability table index of a `Capability` pointer.
+@inline(always)
+pub fn WirePointer.cap_index(p: WirePointer) -> u32 {
+    p.hi
+}
+
+/// Encodes a `Struct` pointer with signed 30-bit offset relative to the word after this pointer.
+@inline
+pub fn WirePointer.encode_struct(offset_from_next: i32, size: StructSize) -> WirePointer fails { CapnpError } {
+    if offset_from_next < MIN_POINTER_OFFSET || offset_from_next > MAX_POINTER_OFFSET {
+        fail .OutOfBoundsPointer
+    }
+    let lo: u32 = (offset_from_next.to_u32() & 0x3fff_ffffu32) << 2u32
+    let hi: u32 = size.data_words.to_u32() | (size.pointer_count.to_u32() << 16u32)
+    WirePointer { lo, hi }
+}
+
+/// Encodes a canonical non-null pointer to a zero-sized (`0` data, `0` pointers) struct.
+@inline(always)
+pub fn WirePointer.encode_empty_struct() -> WirePointer {
+    WirePointer { lo: EMPTY_STRUCT_LO, hi: 0u32 }
+}
+
+/// Encodes a `List` pointer (non-composite `element_count` or `InlineComposite` `word_count`).
+@inline
+pub fn WirePointer.encode_list(offset_from_next: i32, elem_size: ElementSize, count_or_words: u32) -> WirePointer fails { CapnpError } {
+    if offset_from_next < MIN_POINTER_OFFSET || offset_from_next > MAX_POINTER_OFFSET {
+        fail .OutOfBoundsPointer
+    }
+    if count_or_words > MAX_LIST_ELEMENTS {
+        fail .ListTooLarge { count: count_or_words.to_u64() }
+    }
+    let lo: u32 = ((offset_from_next.to_u32() & 0x3fff_ffffu32) << 2u32) | 1u32
+    let hi: u32 = (count_or_words << 3u32) | elem_size.to_code()
+    WirePointer { lo, hi }
+}
+
+/// Encodes the 1-word tag header that precedes elements of an `InlineComposite` struct list.
+@inline
+pub fn WirePointer.encode_inline_composite_tag(element_count: u32, size: StructSize) -> WirePointer fails { CapnpError } {
+    if element_count > 0x3fff_ffffu32 {
+        fail .ListTooLarge { count: element_count.to_u64() }
+    }
+    let lo: u32 = element_count << 2u32
+    let hi: u32 = size.data_words.to_u32() | (size.pointer_count.to_u32() << 16u32)
+    WirePointer { lo, hi }
+}
+
+/// Encodes a single-hop or double-far `Far` pointer targeting `(segment_id, offset_words)`.
+@inline
+pub fn WirePointer.encode_far(is_double: bool, offset_words: u32, segment_id: u32) -> WirePointer fails { CapnpError } {
+    if offset_words > MAX_FAR_OFFSET_WORDS {
+        fail .OutOfBoundsPointer
+    }
+    let dbl: u32 = if is_double { 4u32 } else { 0u32 }
+    let lo: u32 = (offset_words << 3u32) | dbl | 2u32
+    WirePointer { lo, hi: segment_id }
+}
+
+/// Encodes a `Capability` interface pointer with capability table index `index`.
+@inline(always)
+pub fn WirePointer.encode_capability(index: u32) -> WirePointer {
+    WirePointer { lo: 3u32, hi: index }
+}
+
+/// Rounds a byte count up to whole 64-bit Cap'n Proto words (overflow-safe).
+@inline(always)
+pub fn round_bytes_up_to_words(bytes: u64) -> u64 {
+    if bytes == 0u64 {
+        0u64
+    } else {
+        ((bytes - 1u64) >> 3u64) + 1u64
+    }
+}
+
+/// Rounds a bit count up to whole 64-bit Cap'n Proto words (overflow-safe).
+@inline(always)
+pub fn round_bits_up_to_words(bits: u64) -> u64 {
+    if bits == 0u64 {
+        0u64
+    } else {
+        ((bits - 1u64) >> 6u64) + 1u64
+    }
+}
+
+/// Rounds a bit count up to whole bytes (overflow-safe).
+@inline(always)
+pub fn round_bits_up_to_bytes(bits: u64) -> u64 {
+    if bits == 0u64 {
+        0u64
+    } else {
+        ((bits - 1u64) >> 3u64) + 1u64
+    }
+}
+
+/// Validates an `InlineComposite` tag word against the list's declared `word_count` and
+/// returns the actual element words (`element_count * struct_word_size`).
+@inline
+priv fn check_inline_composite_tag(tag: WirePointer, word_count: u32) -> u32 fails { CapnpError } {
+    if tag.kind() != .Struct {
+        fail .NonStructInlineComposite
+    }
+    let used_words: u64 = tag.inline_composite_tag_element_count().to_u64() * tag.struct_word_size().to_u64()
+    if used_words > word_count.to_u64() {
+        fail .InlineCompositeOverrun
+    }
+    used_words.to_u32()
+}
+
+/// Computes the target word index from `(ptr_word, offset_in_words)` within a segment of
+/// `seg_len_words` words, allowing one-past-the-end (`== seg_len_words`) just like upstream.
+@inline
+priv fn checked_target_word(ptr_word: u64, offset_in_words: i64, seg_len_words: u64) -> u64 fails { CapnpError } {
+    let target: i64 = ptr_word.to_i64() + offset_in_words
+    if target < 0i64 || target.to_u64() > seg_len_words {
+        fail .OutOfBoundsPointer
+    }
+    target.to_u64()
+}
+
+/// Verifies that `[start_word .. start_word + word_count)` lies completely within `0..seg_len_words`.
+@inline
+priv fn check_word_interval(seg_len_words: u64, start_word: u64, word_count: u64) fails { CapnpError } {
+    if start_word > seg_len_words || word_count > seg_len_words - start_word {
+        fail .OutOfBoundsPointer
+    }
+}

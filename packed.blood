@@ -1,0 +1,551 @@
+/// Official Cap'n Proto packed stream compression and decompression (`capnp::serialize_packed`).
+///
+/// Packing operates on 8-byte words:
+/// - Tag `0x00`: followed by `count: u8`, encoding `1 + count` all-zero words (up to 256 words / 2048 B).
+/// - Tag `0xFF`: 8 literal bytes followed by `count: u8` and `count` additional verbatim words
+///   (continuing as long as consecutive words contain `< 2` zero bytes, matching `capnproto-rust`).
+/// - Tag `0x01..=0xFE`: 8-bit bitmask where bit `i` indicates whether byte `i` of the word is non-zero;
+///   followed by exactly `popcount(tag)` non-zero bytes in ascending index order.
+namespace capnp
+
+/// Branchless SWAR popcount for an 8-bit tag byte (`0..=8`).
+@inline(always)
+priv fn popcount8(b: u8) -> u64 {
+    let x: u64 = b.to_u64()
+    let x1: u64 = x - ((x >> 1u64) & 0x55u64)
+    let x2: u64 = (x1 & 0x33u64) + ((x1 >> 2u64) & 0x33u64)
+    (x2 + (x2 >> 4u64)) & 0x0fu64
+}
+
+/// Counts zero bytes inside the 8-byte word at `src[at..at + 8]`.
+@inline
+priv fn count_zero_bytes_in_word(src: [u8], at: u64) -> u64 {
+    let z: u64 = 0u64
+    if src[at] == 0u8 { z += 1u64 }
+    if src[at + 1u64] == 0u8 { z += 1u64 }
+    if src[at + 2u64] == 0u8 { z += 1u64 }
+    if src[at + 3u64] == 0u8 { z += 1u64 }
+    if src[at + 4u64] == 0u8 { z += 1u64 }
+    if src[at + 5u64] == 0u8 { z += 1u64 }
+    if src[at + 6u64] == 0u8 { z += 1u64 }
+    if src[at + 7u64] == 0u8 { z += 1u64 }
+    z
+}
+
+/// Worst-case packed byte length for an 8-byte-aligned input of `word_bytes_len` bytes.
+@inline(always)
+pub fn pack_max_len(word_bytes_len: u64) -> u64 {
+    (word_bytes_len >> 3u64) * 10u64
+}
+
+/// Packs 8-byte-aligned `words_bytes` directly into caller buffer `out` with zero heap allocations.
+/// Returns the number of packed bytes written to `out`.
+pub fn pack_into(words_bytes: [u8], mut out: [u8]) -> u64 fails { CapnpError } {
+    let n: u64 = words_bytes.len()
+    if (n & 7u64) != 0u64 {
+        fail .UnalignedWordLength { len: n }
+    }
+    let out_cap: u64 = out.len()
+    let in_pos: u64 = 0u64
+    let out_pos: u64 = 0u64
+
+    while in_pos < n {
+        if out_pos >= out_cap {
+            fail .BufferTooSmall { needed: out_pos + 1u64, available: out_cap }
+        }
+        let tag_pos: u64 = out_pos
+        out_pos += 1u64
+        let tag: u8 = 0u8
+        for bit in 0u64..8u64 {
+            let b: u8 = words_bytes[in_pos + bit]
+            if b != 0u8 {
+                if out_pos >= out_cap {
+                    fail .BufferTooSmall { needed: out_pos + 1u64, available: out_cap }
+                }
+                out[out_pos] = b
+                out_pos += 1u64
+                tag |= 1u8 << bit.to_u8()
+            }
+        }
+        out[tag_pos] = tag
+        in_pos += BYTES_PER_WORD
+
+        if tag == 0u8 {
+            let run: u64 = 0u64
+            while run < 255u64 && in_pos < n && std.bytes.load_u64_le(words_bytes, in_pos) == 0u64 {
+                run += 1u64
+                in_pos += BYTES_PER_WORD
+            }
+            if out_pos >= out_cap {
+                fail .BufferTooSmall { needed: out_pos + 1u64, available: out_cap }
+            }
+            out[out_pos] = run.to_u8()
+            out_pos += 1u64
+        } else if tag == 0xffu8 {
+            let run: u64 = 0u64
+            let run_start: u64 = in_pos
+            while run < 255u64 && in_pos < n && count_zero_bytes_in_word(words_bytes, in_pos) < 2u64 {
+                run += 1u64
+                in_pos += BYTES_PER_WORD
+            }
+            let run_bytes: u64 = run << 3u64
+            if out_cap - out_pos < 1u64 + run_bytes {
+                fail .BufferTooSmall { needed: out_pos + 1u64 + run_bytes, available: out_cap }
+            }
+            out[out_pos] = run.to_u8()
+            out_pos += 1u64
+            for k in 0u64..run_bytes {
+                out[out_pos + k] = words_bytes[run_start + k]
+            }
+            out_pos += run_bytes
+        }
+    }
+    out_pos
+}
+
+/// Appends the packed representation of 8-byte-aligned `words_bytes` onto `out`.
+pub fn pack_append(words_bytes: [u8], mut out: Vec<u8>) fails { CapnpError } {
+    let n: u64 = words_bytes.len()
+    if (n & 7u64) != 0u64 {
+        fail .UnalignedWordLength { len: n }
+    }
+    let in_pos: u64 = 0u64
+    while in_pos < n {
+        let tag_pos: u64 = out.len()
+        out.push(0u8)
+        let tag: u8 = 0u8
+        for bit in 0u64..8u64 {
+            let b: u8 = words_bytes[in_pos + bit]
+            if b != 0u8 {
+                out.push(b)
+                tag |= 1u8 << bit.to_u8()
+            }
+        }
+        out[tag_pos] = tag
+        in_pos += BYTES_PER_WORD
+
+        if tag == 0u8 {
+            let run: u64 = 0u64
+            while run < 255u64 && in_pos < n && std.bytes.load_u64_le(words_bytes, in_pos) == 0u64 {
+                run += 1u64
+                in_pos += BYTES_PER_WORD
+            }
+            out.push(run.to_u8())
+        } else if tag == 0xffu8 {
+            let run: u64 = 0u64
+            let run_start: u64 = in_pos
+            while run < 255u64 && in_pos < n && count_zero_bytes_in_word(words_bytes, in_pos) < 2u64 {
+                run += 1u64
+                in_pos += BYTES_PER_WORD
+            }
+            out.push(run.to_u8())
+            let run_bytes: u64 = run << 3u64
+            if run_bytes > 0u64 {
+                out.push_bytes(words_bytes[run_start..run_start + run_bytes])
+            }
+        }
+    }
+}
+
+/// Packs 8-byte-aligned `words_bytes` using the official Cap'n Proto packed stream format.
+pub fn pack(words_bytes: [u8]) -> Vec<u8> fails { CapnpError } {
+    let n: u64 = words_bytes.len()
+    if (n & 7u64) != 0u64 {
+        fail .UnalignedWordLength { len: n }
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    pack_append(words_bytes, mut out)?
+    out
+}
+
+/// Reconstructs one 64-bit little-endian word from a non-zero, non-`0xFF` packed tag and payload.
+/// Caller must guarantee `pos + popcount8(tag) <= src.len()`.
+@inline
+priv fn decode_tagged_word(tag: u8, src: [u8], pos: u64) -> (u64, u64) {
+    let w: u64 = 0u64
+    let cur: u64 = pos
+    if (tag & 0x01u8) != 0u8 { w |= src[cur].to_u64(); cur += 1u64 }
+    if (tag & 0x02u8) != 0u8 { w |= src[cur].to_u64() << 8u64; cur += 1u64 }
+    if (tag & 0x04u8) != 0u8 { w |= src[cur].to_u64() << 16u64; cur += 1u64 }
+    if (tag & 0x08u8) != 0u8 { w |= src[cur].to_u64() << 24u64; cur += 1u64 }
+    if (tag & 0x10u8) != 0u8 { w |= src[cur].to_u64() << 32u64; cur += 1u64 }
+    if (tag & 0x20u8) != 0u8 { w |= src[cur].to_u64() << 40u64; cur += 1u64 }
+    if (tag & 0x40u8) != 0u8 { w |= src[cur].to_u64() << 48u64; cur += 1u64 }
+    if (tag & 0x80u8) != 0u8 { w |= src[cur].to_u64() << 56u64; cur += 1u64 }
+    (w, cur)
+}
+
+/// Stateful, zero-allocation packed stream decoder cursor that supports runs spanning header/body
+/// reads while enforcing exact message boundaries on completion.
+@derive(Copy, Eq, Show)
+priv struct PackedCursor {
+    pos: u64,
+    zero_run_rem: u64,
+    lit_run_rem: u64,
+}
+
+@inline(always)
+priv fn PackedCursor.new() -> PackedCursor {
+    PackedCursor { pos: 0u64, zero_run_rem: 0u64, lit_run_rem: 0u64 }
+}
+
+/// Unpacks exactly `word_count` words (`word_count * 8` bytes) from `packed` into
+/// `out[out_offset .. out_offset + word_count * 8]` with zero heap allocations.
+priv fn unpack_words_into_cursor(
+    mut cur: PackedCursor,
+    packed: [u8],
+    mut out: [u8],
+    out_offset: u64,
+    word_count: u64,
+) fails { CapnpError } {
+    let in_len: u64 = packed.len()
+    let words_left: u64 = word_count
+    let dst: u64 = out_offset
+
+    while words_left > 0u64 {
+        if cur.zero_run_rem > 0u64 {
+            let take: u64 = if cur.zero_run_rem < words_left { cur.zero_run_rem } else { words_left }
+            for _ in 0u64..take {
+                std.bytes.store_u64_le_slice(mut out, dst, 0u64)
+                dst += BYTES_PER_WORD
+            }
+            cur.zero_run_rem -= take
+            words_left -= take
+            continue
+        }
+        if cur.lit_run_rem > 0u64 {
+            let take: u64 = if cur.lit_run_rem < words_left { cur.lit_run_rem } else { words_left }
+            let take_bytes: u64 = take << 3u64
+            if in_len - cur.pos < take_bytes {
+                fail .PrematureEndOfPackedInput
+            }
+            for _ in 0u64..take {
+                let w: u64 = std.bytes.load_u64_le(packed, cur.pos)
+                std.bytes.store_u64_le_slice(mut out, dst, w)
+                cur.pos += BYTES_PER_WORD
+                dst += BYTES_PER_WORD
+            }
+            cur.lit_run_rem -= take
+            words_left -= take
+            continue
+        }
+
+        if cur.pos >= in_len {
+            fail .PrematureEndOfPackedInput
+        }
+        let tag: u8 = packed[cur.pos]
+        cur.pos += 1u64
+
+        if tag == 0u8 {
+            if cur.pos >= in_len {
+                fail .PrematureEndOfPackedInput
+            }
+            let extra: u64 = packed[cur.pos].to_u64()
+            cur.pos += 1u64
+            std.bytes.store_u64_le_slice(mut out, dst, 0u64)
+            dst += BYTES_PER_WORD
+            words_left -= 1u64
+            cur.zero_run_rem = extra
+        } else if tag == 0xffu8 {
+            if in_len - cur.pos < 9u64 {
+                fail .PrematureEndOfPackedInput
+            }
+            let first_w: u64 = std.bytes.load_u64_le(packed, cur.pos)
+            cur.pos += BYTES_PER_WORD
+            let extra: u64 = packed[cur.pos].to_u64()
+            cur.pos += 1u64
+            std.bytes.store_u64_le_slice(mut out, dst, first_w)
+            dst += BYTES_PER_WORD
+            words_left -= 1u64
+            cur.lit_run_rem = extra
+        } else {
+            let need: u64 = popcount8(tag)
+            if in_len - cur.pos < need {
+                fail .PrematureEndOfPackedInput
+            }
+            let (w, next_pos) = decode_tagged_word(tag, packed, cur.pos)
+            cur.pos = next_pos
+            std.bytes.store_u64_le_slice(mut out, dst, w)
+            dst += BYTES_PER_WORD
+            words_left -= 1u64
+        }
+    }
+}
+
+/// Unpacks all of `packed` into caller buffer `out` with zero heap allocations.
+/// Returns total unpacked bytes written to `out`.
+pub fn unpack_into(packed: [u8], mut out: [u8]) -> u64 fails { CapnpError } {
+    let in_len: u64 = packed.len()
+    let out_cap: u64 = out.len()
+    let pos: u64 = 0u64
+    let dst: u64 = 0u64
+
+    while pos < in_len {
+        let tag: u8 = packed[pos]
+        pos += 1u64
+
+        if tag == 0u8 {
+            if pos >= in_len {
+                fail .PrematureEndOfPackedInput
+            }
+            let count: u64 = 1u64 + packed[pos].to_u64()
+            pos += 1u64
+            let add_bytes: u64 = count << 3u64
+            if out_cap - dst < add_bytes {
+                fail .BufferTooSmall { needed: dst + add_bytes, available: out_cap }
+            }
+            for _ in 0u64..count {
+                std.bytes.store_u64_le_slice(mut out, dst, 0u64)
+                dst += BYTES_PER_WORD
+            }
+        } else if tag == 0xffu8 {
+            if in_len - pos < 9u64 {
+                fail .PrematureEndOfPackedInput
+            }
+            let first_w: u64 = std.bytes.load_u64_le(packed, pos)
+            pos += BYTES_PER_WORD
+            let extra: u64 = packed[pos].to_u64()
+            pos += 1u64
+            let extra_bytes: u64 = extra << 3u64
+            if in_len - pos < extra_bytes {
+                fail .PrematureEndOfPackedInput
+            }
+            let total_bytes: u64 = BYTES_PER_WORD + extra_bytes
+            if out_cap - dst < total_bytes {
+                fail .BufferTooSmall { needed: dst + total_bytes, available: out_cap }
+            }
+            std.bytes.store_u64_le_slice(mut out, dst, first_w)
+            dst += BYTES_PER_WORD
+            for _ in 0u64..extra {
+                let w: u64 = std.bytes.load_u64_le(packed, pos)
+                std.bytes.store_u64_le_slice(mut out, dst, w)
+                pos += BYTES_PER_WORD
+                dst += BYTES_PER_WORD
+            }
+        } else {
+            let need: u64 = popcount8(tag)
+            if in_len - pos < need {
+                fail .PrematureEndOfPackedInput
+            }
+            if out_cap - dst < BYTES_PER_WORD {
+                fail .BufferTooSmall { needed: dst + BYTES_PER_WORD, available: out_cap }
+            }
+            let (w, next_pos) = decode_tagged_word(tag, packed, pos)
+            pos = next_pos
+            std.bytes.store_u64_le_slice(mut out, dst, w)
+            dst += BYTES_PER_WORD
+        }
+    }
+    dst
+}
+
+/// Unpacks exactly `out.len()` bytes (must be a multiple of 8) from the front of `packed` with
+/// zero heap allocations, failing with `PackedRunOverflow` if a zero/literal run would cross
+/// past the end of `out`. Returns the number of packed bytes consumed.
+pub fn unpack_exact_into(packed: [u8], mut out: [u8]) -> u64 fails { CapnpError } {
+    let out_len: u64 = out.len()
+    if (out_len & 7u64) != 0u64 {
+        fail .UnalignedWordLength { len: out_len }
+    }
+    let cur: PackedCursor = PackedCursor.new()
+    unpack_words_into_cursor(mut cur, packed, mut out, 0u64, out_len >> 3u64)?
+    if cur.zero_run_rem != 0u64 || cur.lit_run_rem != 0u64 {
+        fail .PackedRunOverflow
+    }
+    cur.pos
+}
+
+/// Unpacks all of `packed` into a `Vec<u8>`, refusing any stream whose unpacked word count
+/// exceeds `max_words` (anti-amplification / zip-bomb guard checked before emitting words).
+pub fn unpack(packed: [u8], max_words: u64) -> Vec<u8> fails { CapnpError } {
+    let in_len: u64 = packed.len()
+    let pos: u64 = 0u64
+    let words_written: u64 = 0u64
+    let out: Vec<u8> = Vec.with_capacity<u8>(in_len)
+
+    while pos < in_len {
+        let tag: u8 = packed[pos]
+        pos += 1u64
+
+        if tag == 0u8 {
+            if pos >= in_len {
+                fail .PrematureEndOfPackedInput
+            }
+            let count: u64 = 1u64 + packed[pos].to_u64()
+            pos += 1u64
+            if count > max_words - words_written {
+                fail .MessageTooLarge { words: words_written + count, limit: max_words }
+            }
+            words_written += count
+            for _ in 0u64..count {
+                out.push_u64_le(0u64)
+            }
+        } else if tag == 0xffu8 {
+            if in_len - pos < 9u64 {
+                fail .PrematureEndOfPackedInput
+            }
+            let first_w: u64 = std.bytes.load_u64_le(packed, pos)
+            pos += BYTES_PER_WORD
+            let extra: u64 = packed[pos].to_u64()
+            pos += 1u64
+            let extra_bytes: u64 = extra << 3u64
+            if in_len - pos < extra_bytes {
+                fail .PrematureEndOfPackedInput
+            }
+            let count: u64 = 1u64 + extra
+            if count > max_words - words_written {
+                fail .MessageTooLarge { words: words_written + count, limit: max_words }
+            }
+            words_written += count
+            out.push_u64_le(first_w)
+            if extra_bytes > 0u64 {
+                out.push_bytes(packed[pos..pos + extra_bytes])
+                pos += extra_bytes
+            }
+        } else {
+            let need: u64 = popcount8(tag)
+            if in_len - pos < need {
+                fail .PrematureEndOfPackedInput
+            }
+            if 1u64 > max_words - words_written {
+                fail .MessageTooLarge { words: words_written + 1u64, limit: max_words }
+            }
+            let (w, next_pos) = decode_tagged_word(tag, packed, pos)
+            pos = next_pos
+            words_written += 1u64
+            out.push_u64_le(w)
+        }
+    }
+    out
+}
+
+/// Unpacks one packed Cap'n Proto message from the front of `packed` directly into caller buffer
+/// `scratch` with zero heap allocations, enforcing `opts.traversal_limit_in_words` before unpacking
+/// the body. Returns `(unpacked_bytes_len, packed_bytes_consumed)`.
+///
+/// The caller can then obtain a zero-copy `MessageView` via:
+/// `read_message_from_flat_slice(scratch[0..unpacked_len], opts)?`.
+pub fn unpack_message_into(packed: [u8], mut scratch: [u8], opts: ReaderOptions) -> (u64, u64) fails { CapnpError } {
+    if packed.len() == 0u64 {
+        fail .EmptySlice
+    }
+    let cap: u64 = scratch.len()
+    if cap < BYTES_PER_WORD {
+        fail .BufferTooSmall { needed: BYTES_PER_WORD, available: cap }
+    }
+    let cur: PackedCursor = PackedCursor.new()
+    // Word 0 of header: segment_count - 1 and segment 0 length
+    unpack_words_into_cursor(mut cur, packed, mut scratch, 0u64, 1u64)?
+    let seg_count: u64 = std.bytes.load_u32_le(scratch, 0u64).to_u64() + 1u64
+    if seg_count == 0u64 || seg_count >= MAX_SEGMENTS_COUNT {
+        fail .InvalidNumberOfSegments { count: seg_count }
+    }
+    let hdr_bytes: u64 = header_byte_len(seg_count)
+    if cap < hdr_bytes {
+        fail .BufferTooSmall { needed: hdr_bytes, available: cap }
+    }
+    let extra_hdr_words: u64 = (hdr_bytes >> 3u64) - 1u64
+    if extra_hdr_words > 0u64 {
+        unpack_words_into_cursor(mut cur, packed, mut scratch, BYTES_PER_WORD, extra_hdr_words)?
+    }
+
+    let max_safe_words: u64 = std.u64.MAX >> 3u64
+    let total_words: u64 = 0u64
+    for i in 0u64..seg_count {
+        let seg_w: u64 = std.bytes.load_u32_le(scratch, 4u64 + (i << 2u64)).to_u64()
+        if seg_w > max_safe_words - total_words {
+            fail .MessageSizeOverflow
+        }
+        total_words += seg_w
+    }
+    if opts.traversal_limit_in_words != std.u64.MAX && total_words > opts.traversal_limit_in_words {
+        fail .MessageTooLarge {
+            words: total_words,
+            limit: opts.traversal_limit_in_words,
+        }
+    }
+    let total_bytes: u64 = hdr_bytes + (total_words << 3u64)
+    if cap < total_bytes {
+        fail .BufferTooSmall { needed: total_bytes, available: cap }
+    }
+    if total_words > 0u64 {
+        unpack_words_into_cursor(mut cur, packed, mut scratch, hdr_bytes, total_words)?
+    }
+    if cur.zero_run_rem != 0u64 || cur.lit_run_rem != 0u64 {
+        fail .PackedRunOverflow
+    }
+    (total_bytes, cur.pos)
+}
+
+/// Unpacks one packed Cap'n Proto message from the front of `packed` into an `OwnedMessage`,
+/// returning `(OwnedMessage, trailing_packed_bytes)`.
+///
+/// Validates the segment table and `opts.traversal_limit_in_words` *before* allocating the body
+/// buffer, preventing memory exhaustion on malicious packed streams.
+pub fn take_packed_message(packed: [u8], opts: ReaderOptions) -> (OwnedMessage, [u8]) fails { CapnpError } {
+    if packed.len() == 0u64 {
+        fail .EmptySlice
+    }
+    let cur: PackedCursor = PackedCursor.new()
+    let word0: [u8; 8] = [0u8; 8]
+    unpack_words_into_cursor(mut cur, packed, mut word0, 0u64, 1u64)?
+    let seg_count: u64 = std.bytes.load_u32_le(word0, 0u64).to_u64() + 1u64
+    if seg_count == 0u64 || seg_count >= MAX_SEGMENTS_COUNT {
+        fail .InvalidNumberOfSegments { count: seg_count }
+    }
+    let hdr_bytes: u64 = header_byte_len(seg_count)
+    let hdr_buf: Vec<u8> = Vec.filled<u8>(hdr_bytes, 0u8)
+    for k in 0u64..BYTES_PER_WORD {
+        hdr_buf[k] = word0[k]
+    }
+    let extra_hdr_words: u64 = (hdr_bytes >> 3u64) - 1u64
+    if extra_hdr_words > 0u64 {
+        let hdr_mut: [u8] = hdr_buf.slice_mut(0u64, hdr_bytes)
+        unpack_words_into_cursor(mut cur, packed, mut hdr_mut, BYTES_PER_WORD, extra_hdr_words)?
+    }
+
+    let max_safe_words: u64 = std.u64.MAX >> 3u64
+    let total_words: u64 = 0u64
+    let hdr_view: [u8] = hdr_buf.view_of()
+    for i in 0u64..seg_count {
+        let seg_w: u64 = std.bytes.load_u32_le(hdr_view, 4u64 + (i << 2u64)).to_u64()
+        if seg_w > max_safe_words - total_words {
+            fail .MessageSizeOverflow
+        }
+        total_words += seg_w
+    }
+    if opts.traversal_limit_in_words != std.u64.MAX && total_words > opts.traversal_limit_in_words {
+        fail .MessageTooLarge {
+            words: total_words,
+            limit: opts.traversal_limit_in_words,
+        }
+    }
+    let total_bytes: u64 = hdr_bytes + (total_words << 3u64)
+    let full: Vec<u8> = Vec.filled<u8>(total_bytes, 0u8)
+    for k in 0u64..hdr_bytes {
+        full[k] = hdr_buf[k]
+    }
+    if total_words > 0u64 {
+        let full_mut: [u8] = full.slice_mut(0u64, total_bytes)
+        unpack_words_into_cursor(mut cur, packed, mut full_mut, hdr_bytes, total_words)?
+    }
+    if cur.zero_run_rem != 0u64 || cur.lit_run_rem != 0u64 {
+        fail .PackedRunOverflow
+    }
+    let consumed: u64 = cur.pos
+    let msg: OwnedMessage = OwnedMessage.from_bytes(move full, opts)?
+    (move msg, packed[consumed..packed.len()])
+}
+
+/// Unpacks a packed Cap'n Proto message from `packed` into an `OwnedMessage`.
+@inline
+pub fn read_packed_message(packed: [u8], opts: ReaderOptions) -> OwnedMessage fails { CapnpError } {
+    let (msg, _) = take_packed_message(packed, opts)?
+    msg
+}
+
+/// Serializes `builder` with standard framing and compresses it with Cap'n Proto packed encoding.
+pub fn write_packed_message(builder: MessageBuilder) -> Vec<u8> fails { CapnpError } {
+    let framed: Vec<u8> = write_message_to_bytes(builder)
+    pack(framed.view_of())?
+}

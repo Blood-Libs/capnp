@@ -1,0 +1,11 @@
+/// Pure Blood implementation of the Cap'n Proto zero-copy binary wire format,
+/// official packed stream compression, multi-segment arena builder/reader,
+/// deterministic canonicalizer, and `.capnp` schema layout parser.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "capnp"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

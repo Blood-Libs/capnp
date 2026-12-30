@@ -1,0 +1,96 @@
+/// Error types for the pure Blood Cap'n Proto wire format, framing, packed compression,
+/// canonicalization, and `.capnp` schema parser.
+///
+/// All error values are `@derive(Copy, Eq, Show)` so error paths never heap-allocate
+/// (preserving `@budget(max_heap_allocs: 0)` on zero-copy read/validation hot paths).
+namespace capnp
+
+/// Fine-grained failure codes emitted by the `.capnp` schema lexer and parser.
+@derive(Copy, Eq, Show)
+pub enum SchemaErrorCode {
+    UnexpectedEof,
+    UnexpectedChar,
+    UnexpectedToken,
+    ExpectedSemicolon,
+    ExpectedBraceOpen,
+    ExpectedBraceClose,
+    ExpectedParenOpen,
+    ExpectedParenClose,
+    ExpectedColon,
+    ExpectedEquals,
+    ExpectedIdentifier,
+    ExpectedType,
+    ExpectedOrdinal,
+    InvalidFileId,
+    InvalidNumber,
+    InvalidString,
+    DuplicateOrdinal,
+    DuplicateName,
+    UnsupportedNestingDepth,
+}
+
+/// Unified error type returned by Cap'n Proto decoding, encoding, packing,
+/// canonicalization, and schema parsing operations.
+@derive(Copy, Eq, Show)
+pub enum CapnpError {
+    /// Input byte slice was empty when a message header was expected.
+    EmptySlice,
+    /// Input ended before the declared segment table or segment body completed.
+    MessageEndsPrematurely { expected_words: u64, actual_words: u64 },
+    /// Segment count was `0` or exceeded `MAX_SEGMENTS_COUNT` (512).
+    InvalidNumberOfSegments { count: u64 },
+    /// Far pointer referenced a segment ID outside `0..segment_count`.
+    InvalidSegmentId { id: u32 },
+    /// Segment byte/word count arithmetic overflowed `u64`.
+    MessageSizeOverflow,
+    /// Declared or unpacked message exceeded the configured word limit.
+    MessageTooLarge { words: u64, limit: u64 },
+    /// Cumulative dereferenced words exceeded `ReaderOptions.traversal_limit_in_words`.
+    ReadLimitExceeded,
+    /// Pointer dereference depth exceeded `ReaderOptions.nesting_limit` (possible cycle).
+    NestingLimitExceeded,
+    /// Pointer offset or target interval fell outside its segment bounds.
+    OutOfBoundsPointer,
+    /// Single-hop far pointer landed on another far pointer.
+    MalformedFarPointer,
+    /// Double-far landing pad was not a valid `(single-far, non-far tag)` pair.
+    MalformedDoubleFarPointer,
+    /// Dereferenced pointer kind did not match the requested type.
+    UnexpectedPointerKind { expected: PointerKind, actual: PointerKind },
+    /// Pointer had kind `Capability` (`11`) with non-zero reserved bits in its lower 32 bits.
+    UnknownPointerType,
+    /// List pointer had an element size incompatible with the expected element size.
+    IncompatibleElementSize { expected: ElementSize, actual: ElementSize },
+    /// Attempted to read or upgrade a `Bit` list as a struct or non-bit list.
+    FoundBitListWhereStructListWasExpected,
+    /// Attempted to read an `InlineComposite` struct list as a `Bit` list.
+    FoundStructListWhereBitListWasExpected,
+    /// `InlineComposite` list tag word was not a `Struct` pointer.
+    NonStructInlineComposite,
+    /// `InlineComposite` list `element_count * struct_words` exceeded the list's declared word count.
+    InlineCompositeOverrun,
+    /// `Text` blob had length `0` or its final byte was not `0x00` (NUL terminator).
+    TextNotNulTerminated,
+    /// `Text` payload (excluding trailing NUL) was not valid UTF-8.
+    InvalidUtf8,
+    /// Requested a capability from a null pointer.
+    NullCapabilityPointer,
+    /// Canonical Cap'n Proto messages cannot contain capability pointers.
+    CannotCanonicalizeCapability,
+    /// Caller-supplied destination buffer was too small for the operation.
+    BufferTooSmall { needed: u64, available: u64 },
+    /// Byte slice length was not a multiple of 8 bytes (one 64-bit Cap'n Proto word).
+    UnalignedWordLength { len: u64 },
+    /// Packed stream ended inside a word payload, zero-run count, or literal-run payload.
+    PrematureEndOfPackedInput,
+    /// Packed zero-run or literal-run exceeded the exact requested output word boundary.
+    PackedRunOverflow,
+    /// List element count or inline-composite word count exceeded the 29-bit wire limit (`2^29 - 1`).
+    ListTooLarge { count: u64 },
+    /// Struct or allocation size overflowed the wire limit.
+    StructSizeTooLarge,
+    /// Element or pointer index fell outside the valid range `0..len`.
+    IndexOutOfBounds { index: u64, len: u64 },
+    /// `.capnp` schema source failed to parse at `line:col`.
+    SchemaParseError { line: u64, col: u64, code: SchemaErrorCode },
+}

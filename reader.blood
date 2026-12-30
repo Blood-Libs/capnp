@@ -1,0 +1,1021 @@
+/// Zero-copy, zero-allocation Cap'n Proto readers (`PointerReader`, `StructReader`, `ListReader`).
+///
+/// All reader types are compact (`<= 64` bytes — one CPU cache line) `@derive(Copy)` views over
+/// `MessageView`, reading directly from the borrowed wire bytes with zero heap allocations
+/// (`@budget(max_heap_allocs: 0)`):
+/// - Supports all 4 pointer kinds (`Struct`, `List`, `Far` single-hop & double-far, `Capability`).
+/// - Supports all 8 `ElementSize` encodings (`Empty`..`InlineComposite`) including schema list upgrades.
+/// - Applies native Cap'n Proto XOR default values on all primitive struct fields, returning the
+///   default when a field lies beyond `data_words` (forward/backward schema evolution).
+/// - Validates `Text` NUL-termination + UTF-8 without copying, and slices `Data` directly.
+/// - Enforces cumulative `ReadLimiter` traversal word budgets and `nesting_limit` against
+///   amplification attacks, cyclic pointers, and out-of-bounds offsets.
+namespace capnp
+
+/// Follows a pointer at `(seg_id, ptr_word_idx)` through single-hop or double-far landing pads,
+/// returning `(target_seg_id, target_word_idx, resolved_wire_pointer)`.
+///
+/// Bounds-checks and charges landing pads (1 or 2 words) to `lim`. Callers must bounds-check
+/// the target object interval in `target_seg_id` before dereferencing it.
+priv fn follow_fars(
+    segs: SegmentRef,
+    seg_id: u32,
+    ptr_word_idx: u64,
+    mut lim: ReadLimiter,
+) -> (u32, u64, WirePointer) fails { CapnpError } {
+    let (seg_start, seg_len_words) = segref_span(segs, seg_id)?
+    check_word_interval(seg_len_words, ptr_word_idx, 1u64)?
+    let raw: WirePointer = WirePointer.load(segs.bytes, seg_start + (ptr_word_idx << 3u64))
+
+    if raw.kind() == .Far {
+        let far_seg: u32 = raw.far_segment_id()
+        let (far_start, far_len_words) = segref_span(segs, far_seg)?
+        let pad_word: u64 = raw.far_offset_words().to_u64()
+        let is_double: bool = raw.far_is_double()
+        let pad_words: u64 = if is_double { 2u64 } else { 1u64 }
+        check_word_interval(far_len_words, pad_word, pad_words)?
+        lim.charge(pad_words)?
+
+        let pad0: WirePointer = WirePointer.load(segs.bytes, far_start + (pad_word << 3u64))
+        if !is_double {
+            if pad0.kind() == .Far {
+                fail .MalformedFarPointer
+            }
+            if pad0.is_positional() {
+                let target_w: u64 = checked_target_word(pad_word, pad0.offset_in_words(), far_len_words)?
+                return (far_seg, target_w, pad0)
+            }
+            return (far_seg, pad_word, pad0)
+        } else {
+            if pad0.kind() != .Far || pad0.far_is_double() {
+                fail .MalformedDoubleFarPointer
+            }
+            let tag: WirePointer = WirePointer.load(segs.bytes, far_start + ((pad_word + 1u64) << 3u64))
+            if tag.kind() == .Far {
+                fail .MalformedDoubleFarPointer
+            }
+            let dst_seg: u32 = pad0.far_segment_id()
+            // Validate destination segment exists; caller bounds-checks target_w + size before dereferencing.
+            let _ = segref_span(segs, dst_seg)?
+            return (dst_seg, pad0.far_offset_words().to_u64(), tag)
+        }
+    }
+
+    if raw.is_positional() {
+        let target_w: u64 = checked_target_word(ptr_word_idx, raw.offset_in_words(), seg_len_words)?
+        (seg_id, target_w, raw)
+    } else {
+        (seg_id, ptr_word_idx, raw)
+    }
+}
+
+/// Zero-copy `@derive(Copy)` reader pointing at a single wire pointer slot (or null).
+/// Sized at 40 bytes (well under one 64-byte cache line).
+@derive(Copy)
+pub struct PointerReader {
+    priv segs: SegmentRef,
+    priv segment_id: u32,
+    priv ptr_word_idx: u32,
+    priv nesting_limit: u32,
+    priv is_valid_slot: bool,
+}
+
+/// Constructs a null/default `PointerReader` anchored to `segs`.
+@inline(always)
+priv fn PointerReader.null_for(segs: SegmentRef, nesting_limit: u32) -> PointerReader {
+    PointerReader {
+        segs,
+        segment_id: 0u32,
+        ptr_word_idx: 0u32,
+        nesting_limit,
+        is_valid_slot: false,
+    }
+}
+
+/// Returns the root `PointerReader` at word 0 of segment 0, validating bounds and charging 1 word.
+@inline
+pub fn MessageView.root_pointer(v: MessageView, mut lim: ReadLimiter) -> PointerReader fails { CapnpError } {
+    let (_, seg0_words) = segref_span(v.segs, 0u32)?
+    check_word_interval(seg0_words, 0u64, 1u64)?
+    lim.charge(1u64)?
+    PointerReader {
+        segs: v.segs,
+        segment_id: 0u32,
+        ptr_word_idx: 0u32,
+        nesting_limit: v.options.nesting_limit,
+        is_valid_slot: true,
+    }
+}
+
+/// Convenience helper: reads the root pointer of `v` as a `StructReader`.
+@inline
+pub fn MessageView.root_struct(v: MessageView, mut lim: ReadLimiter) -> StructReader fails { CapnpError } {
+    let root: PointerReader = v.root_pointer(mut lim)?
+    root.get_struct(mut lim)?
+}
+
+/// Convenience helper: reads the root pointer of `v` as a `ListReader` with `expected` element size.
+@inline
+pub fn MessageView.root_list(v: MessageView, expected: ElementSize, mut lim: ReadLimiter) -> ListReader fails { CapnpError } {
+    let root: PointerReader = v.root_pointer(mut lim)?
+    root.get_list(expected, mut lim)?
+}
+
+/// Convenience helper: reads the root pointer of `v` as zero-copy validated UTF-8 `Text` bytes.
+@inline
+pub fn MessageView.root_text(v: MessageView, mut lim: ReadLimiter) -> [u8] fails { CapnpError } {
+    let root: PointerReader = v.root_pointer(mut lim)?
+    root.get_text(mut lim)?
+}
+
+/// Convenience helper: reads the root pointer of `v` as an owned UTF-8 `str`.
+@inline
+pub fn MessageView.root_text_str(v: MessageView, mut lim: ReadLimiter) -> str fails { CapnpError } {
+    let root: PointerReader = v.root_pointer(mut lim)?
+    root.get_text_str(mut lim)?
+}
+
+/// Convenience helper: reads the root pointer of `v` as a zero-copy `Data` slice.
+@inline
+pub fn MessageView.root_data(v: MessageView, mut lim: ReadLimiter) -> [u8] fails { CapnpError } {
+    let root: PointerReader = v.root_pointer(mut lim)?
+    root.get_data(mut lim)?
+}
+
+/// Computes the total logical size (`MessageSize`) reachable from the root pointer.
+@inline
+pub fn MessageView.total_size(v: MessageView, mut lim: ReadLimiter) -> MessageSize fails { CapnpError } {
+    let root: PointerReader = v.root_pointer(mut lim)?
+    root.total_size(mut lim)?
+}
+
+/// Returns the raw 64-bit `WirePointer` stored in this slot (`WirePointer.null()` if out of range).
+@inline
+pub fn PointerReader.raw(p: PointerReader) -> WirePointer {
+    if !p.is_valid_slot {
+        return WirePointer.null()
+    }
+    let span: Result<(u64, u64), CapnpError> = try segref_span(p.segs, p.segment_id)
+    match span {
+        .Ok((seg_start, seg_len)) => {
+            let idx: u64 = p.ptr_word_idx.to_u64()
+            if idx < seg_len {
+                WirePointer.load(p.segs.bytes, seg_start + (idx << 3u64))
+            } else {
+                WirePointer.null()
+            }
+        },
+        .Err(_) => WirePointer.null(),
+    }
+}
+
+/// True iff this pointer slot is null (all 64 bits zero or beyond the parent struct's pointer count).
+@inline
+pub fn PointerReader.is_null(p: PointerReader) -> bool {
+    p.raw().is_null()
+}
+
+/// Returns the `PointerKind` of the raw wire pointer in this slot.
+@inline
+pub fn PointerReader.kind(p: PointerReader) -> PointerKind {
+    p.raw().kind()
+}
+
+/// Dereferences this pointer as a `StructReader`. A null pointer returns an empty default struct.
+pub fn PointerReader.get_struct(p: PointerReader, mut lim: ReadLimiter) -> StructReader fails { CapnpError } {
+    if p.is_null() {
+        return StructReader.empty_for(p.segs, p.nesting_limit)
+    }
+    if p.nesting_limit == 0u32 {
+        fail .NestingLimitExceeded
+    }
+    let (target_seg, target_word, resolved) = follow_fars(p.segs, p.segment_id, p.ptr_word_idx.to_u64(), mut lim)?
+    if resolved.kind() != .Struct {
+        fail .UnexpectedPointerKind { expected: .Struct, actual: resolved.kind() }
+    }
+    let data_words: u16 = resolved.struct_data_words()
+    let ptr_count: u16 = resolved.struct_pointer_count()
+    let total_words: u64 = resolved.struct_word_size().to_u64()
+    let (seg_start, seg_len_words) = segref_span(p.segs, target_seg)?
+    check_word_interval(seg_len_words, target_word, total_words)?
+    lim.charge(total_words)?
+
+    let data_byte_offset: u64 = seg_start + (target_word << 3u64)
+    let ptr_word_offset: u32 = (target_word + data_words.to_u64()).to_u32()
+    StructReader {
+        segs: p.segs,
+        data_byte_offset,
+        segment_id: target_seg,
+        pointer_word_offset: ptr_word_offset,
+        data_bits: data_words.to_u32() * 64u32,
+        nesting_limit: p.nesting_limit - 1u32,
+        pointer_count: ptr_count,
+    }
+}
+
+/// Dereferences this pointer as a `ListReader`, verifying compatibility with `expected` element size.
+/// A null pointer returns an empty list.
+pub fn PointerReader.get_list(
+    p: PointerReader,
+    expected: ElementSize,
+    mut lim: ReadLimiter,
+) -> ListReader fails { CapnpError } {
+    if p.is_null() {
+        return ListReader.empty_for(p.segs, p.nesting_limit)
+    }
+    if p.nesting_limit == 0u32 {
+        fail .NestingLimitExceeded
+    }
+    let (target_seg, target_word, resolved) = follow_fars(p.segs, p.segment_id, p.ptr_word_idx.to_u64(), mut lim)?
+    if resolved.kind() != .List {
+        fail .UnexpectedPointerKind { expected: .List, actual: resolved.kind() }
+    }
+    let (seg_start, seg_len_words) = segref_span(p.segs, target_seg)?
+    let elem_size: ElementSize = resolved.list_element_size()
+
+    if elem_size == .InlineComposite {
+        let word_count: u32 = resolved.list_inline_composite_word_count()
+        let words_with_tag: u64 = word_count.to_u64() + 1u64
+        check_word_interval(seg_len_words, target_word, words_with_tag)?
+        lim.charge(words_with_tag)?
+
+        let tag: WirePointer = WirePointer.load(p.segs.bytes, seg_start + (target_word << 3u64))
+        let _ = check_inline_composite_tag(tag, word_count)?
+
+        let elem_count: u32 = tag.inline_composite_tag_element_count()
+        let data_words: u16 = tag.struct_data_words()
+        let ptr_count: u16 = tag.struct_pointer_count()
+        let words_per_elem: u32 = tag.struct_word_size()
+
+        if words_per_elem == 0u32 {
+            // Protect against zero-sized struct lists claiming huge element counts.
+            lim.charge(elem_count.to_u64())?
+        }
+
+        // Check schema upgrade compatibility when caller expected a primitive or pointer list.
+        match expected {
+            .Empty | .InlineComposite => {},
+            .Bit => fail .FoundStructListWhereBitListWasExpected,
+            .Byte | .TwoBytes | .FourBytes | .EightBytesNonPointer => {
+                if data_words == 0u16 {
+                    fail .IncompatibleElementSize { expected, actual: .InlineComposite }
+                }
+            },
+            .EightBytesPointer => {
+                if ptr_count == 0u16 {
+                    fail .IncompatibleElementSize { expected, actual: .InlineComposite }
+                }
+            },
+        }
+
+        return ListReader {
+            segs: p.segs,
+            data_byte_offset: seg_start + ((target_word + 1u64) << 3u64),
+            segment_id: target_seg,
+            data_word_offset: (target_word + 1u64).to_u32(),
+            element_count: elem_count,
+            step_bits: words_per_elem * 64u32,
+            struct_data_bits: data_words.to_u32() * 64u32,
+            nesting_limit: p.nesting_limit - 1u32,
+            struct_pointer_count: ptr_count,
+            element_size: .InlineComposite,
+        }
+    }
+
+    let data_bits: u32 = elem_size.data_bits()
+    let ptr_count: u16 = elem_size.pointer_count()
+    let elem_count: u32 = resolved.list_element_count()
+    let step_bits: u32 = elem_size.step_bits()
+    let total_words: u64 = round_bits_up_to_words(elem_count.to_u64() * step_bits.to_u64())
+
+    check_word_interval(seg_len_words, target_word, total_words)?
+    lim.charge(total_words)?
+
+    if elem_size == .Empty {
+        // Protect against Void lists claiming arbitrarily many elements in 0 words.
+        lim.charge(elem_count.to_u64())?
+    }
+
+    if elem_size == .Bit && expected != .Bit {
+        fail .FoundBitListWhereStructListWasExpected
+    }
+
+    let exp_data_bits: u32 = expected.data_bits()
+    let exp_ptr_count: u16 = expected.pointer_count()
+    if exp_data_bits > data_bits || exp_ptr_count > ptr_count {
+        fail .IncompatibleElementSize { expected, actual: elem_size }
+    }
+
+    ListReader {
+        segs: p.segs,
+        data_byte_offset: seg_start + (target_word << 3u64),
+        segment_id: target_seg,
+        data_word_offset: target_word.to_u32(),
+        element_count: elem_count,
+        step_bits,
+        struct_data_bits: data_bits,
+        nesting_limit: p.nesting_limit - 1u32,
+        struct_pointer_count: ptr_count,
+        element_size: elem_size,
+    }
+}
+
+/// Dereferences this pointer as a zero-copy validated UTF-8 `Text` byte slice (excluding NUL).
+/// Null pointers return an empty slice. Fails if not a `Byte` list, missing trailing `0x00`, or invalid UTF-8.
+pub fn PointerReader.get_text(p: PointerReader, mut lim: ReadLimiter) -> [u8] fails { CapnpError } {
+    if p.is_null() {
+        return b""
+    }
+    let (target_seg, target_word, resolved) = follow_fars(p.segs, p.segment_id, p.ptr_word_idx.to_u64(), mut lim)?
+    if resolved.kind() != .List {
+        fail .UnexpectedPointerKind { expected: .List, actual: resolved.kind() }
+    }
+    let es: ElementSize = resolved.list_element_size()
+    if es != .Byte {
+        fail .IncompatibleElementSize { expected: .Byte, actual: es }
+    }
+    let byte_count: u64 = resolved.list_element_count().to_u64()
+    let words: u64 = round_bytes_up_to_words(byte_count)
+    let (seg_start, seg_len_words) = segref_span(p.segs, target_seg)?
+    check_word_interval(seg_len_words, target_word, words)?
+    lim.charge(words)?
+
+    if byte_count == 0u64 {
+        fail .TextNotNulTerminated
+    }
+    let start: u64 = seg_start + (target_word << 3u64)
+    if p.segs.bytes[start + byte_count - 1u64] != 0u8 {
+        fail .TextNotNulTerminated
+    }
+    let text_bytes: [u8] = p.segs.bytes[start..start + byte_count - 1u64]
+    if !std.bytes.is_valid_utf8(text_bytes) {
+        fail .InvalidUtf8
+    }
+    text_bytes
+}
+
+/// Dereferences this pointer as an owned UTF-8 `str` (validating NUL terminator and UTF-8).
+pub fn PointerReader.get_text_str(p: PointerReader, mut lim: ReadLimiter) -> str fails { CapnpError } {
+    let bytes: [u8] = p.get_text(mut lim)?
+    try { std.bytes.to_str(bytes)? } catch { std.Malformed { .. } => fail .InvalidUtf8 }
+}
+
+/// Dereferences this pointer as a zero-copy `Data` byte slice. Null pointers return an empty slice.
+pub fn PointerReader.get_data(p: PointerReader, mut lim: ReadLimiter) -> [u8] fails { CapnpError } {
+    if p.is_null() {
+        return b""
+    }
+    let (target_seg, target_word, resolved) = follow_fars(p.segs, p.segment_id, p.ptr_word_idx.to_u64(), mut lim)?
+    if resolved.kind() != .List {
+        fail .UnexpectedPointerKind { expected: .List, actual: resolved.kind() }
+    }
+    let es: ElementSize = resolved.list_element_size()
+    if es != .Byte {
+        fail .IncompatibleElementSize { expected: .Byte, actual: es }
+    }
+    let byte_count: u64 = resolved.list_element_count().to_u64()
+    let words: u64 = round_bytes_up_to_words(byte_count)
+    let (seg_start, seg_len_words) = segref_span(p.segs, target_seg)?
+    check_word_interval(seg_len_words, target_word, words)?
+    lim.charge(words)?
+
+    let start: u64 = seg_start + (target_word << 3u64)
+    p.segs.bytes[start..start + byte_count]
+}
+
+/// Reads the 32-bit capability index from a `Capability` pointer (fails on null or non-capability).
+pub fn PointerReader.get_capability(p: PointerReader) -> u32 fails { CapnpError } {
+    let raw: WirePointer = p.raw()
+    if raw.is_null() {
+        fail .NullCapabilityPointer
+    }
+    if raw.kind() != .Capability {
+        fail .UnexpectedPointerKind { expected: .Capability, actual: raw.kind() }
+    }
+    if !raw.is_capability() {
+        fail .UnknownPointerType
+    }
+    raw.cap_index()
+}
+
+/// Computes the total logical word & capability size reachable from `p`, enforcing bounds,
+/// `nesting_limit`, and `lim`.
+pub fn PointerReader.total_size(p: PointerReader, mut lim: ReadLimiter) -> MessageSize fails { CapnpError } {
+    if p.is_null() {
+        return MessageSize.new(0u64, 0u32)
+    }
+    if p.nesting_limit == 0u32 {
+        fail .NestingLimitExceeded
+    }
+    let child_nest: u32 = p.nesting_limit - 1u32
+    let (target_seg, target_word, resolved) = follow_fars(p.segs, p.segment_id, p.ptr_word_idx.to_u64(), mut lim)?
+    let (seg_start, seg_len_words) = segref_span(p.segs, target_seg)?
+
+    match resolved.kind() {
+        .Struct => {
+            let sw: u64 = resolved.struct_word_size().to_u64()
+            check_word_interval(seg_len_words, target_word, sw)?
+            lim.charge(sw)?
+            let res: MessageSize = MessageSize.new(sw, 0u32)
+            let ptr_base: u64 = target_word + resolved.struct_data_words().to_u64()
+            let ptr_count: u64 = resolved.struct_pointer_count().to_u64()
+            for i in 0u64..ptr_count {
+                let child: PointerReader = PointerReader {
+                    segs: p.segs,
+                    segment_id: target_seg,
+                    ptr_word_idx: (ptr_base + i).to_u32(),
+                    nesting_limit: child_nest,
+                    is_valid_slot: true,
+                }
+                res = res.add(child.total_size(mut lim)?)
+            }
+            res
+        },
+        .List => {
+            let es: ElementSize = resolved.list_element_size()
+            match es {
+                .Empty => {
+                    let count: u64 = resolved.list_element_count().to_u64()
+                    lim.charge(count)?
+                    MessageSize.new(0u64, 0u32)
+                },
+                .Bit | .Byte | .TwoBytes | .FourBytes | .EightBytesNonPointer => {
+                    let words: u64 = round_bits_up_to_words(
+                        resolved.list_element_count().to_u64() * es.data_bits().to_u64()
+                    )
+                    check_word_interval(seg_len_words, target_word, words)?
+                    lim.charge(words)?
+                    MessageSize.new(words, 0u32)
+                },
+                .EightBytesPointer => {
+                    let count: u64 = resolved.list_element_count().to_u64()
+                    check_word_interval(seg_len_words, target_word, count)?
+                    lim.charge(count)?
+                    let res: MessageSize = MessageSize.new(count, 0u32)
+                    for i in 0u64..count {
+                        let child: PointerReader = PointerReader {
+                            segs: p.segs,
+                            segment_id: target_seg,
+                            ptr_word_idx: (target_word + i).to_u32(),
+                            nesting_limit: child_nest,
+                            is_valid_slot: true,
+                        }
+                        res = res.add(child.total_size(mut lim)?)
+                    }
+                    res
+                },
+                .InlineComposite => {
+                    let word_count: u32 = resolved.list_inline_composite_word_count()
+                    let words_with_tag: u64 = word_count.to_u64() + 1u64
+                    check_word_interval(seg_len_words, target_word, words_with_tag)?
+                    lim.charge(words_with_tag)?
+                    let tag: WirePointer = WirePointer.load(p.segs.bytes, seg_start + (target_word << 3u64))
+                    let actual_words: u32 = check_inline_composite_tag(tag, word_count)?
+                    let count: u64 = tag.inline_composite_tag_element_count().to_u64()
+                    let stride: u64 = tag.struct_word_size().to_u64()
+                    if stride == 0u64 {
+                        lim.charge(count)?
+                    }
+                    // Count actual element words + tag word (matches capnproto-rust layout.rs:879)
+                    let res: MessageSize = MessageSize.new(actual_words.to_u64() + 1u64, 0u32)
+                    let data_w: u64 = tag.struct_data_words().to_u64()
+                    let ptr_c: u64 = tag.struct_pointer_count().to_u64()
+                    if ptr_c > 0u64 {
+                        for elem in 0u64..count {
+                            let ptr_base: u64 = target_word + 1u64 + elem * stride + data_w
+                            for k in 0u64..ptr_c {
+                                let child: PointerReader = PointerReader {
+                                    segs: p.segs,
+                                    segment_id: target_seg,
+                                    ptr_word_idx: (ptr_base + k).to_u32(),
+                                    nesting_limit: child_nest,
+                                    is_valid_slot: true,
+                                }
+                                res = res.add(child.total_size(mut lim)?)
+                            }
+                        }
+                    }
+                    res
+                },
+            }
+        },
+        .Far => fail .MalformedDoubleFarPointer,
+        .Capability => {
+            if resolved.is_capability() {
+                MessageSize.new(0u64, 1u32)
+            } else {
+                fail .UnknownPointerType
+            }
+        },
+    }
+}
+
+/// Zero-copy `@derive(Copy)` reader over a Cap'n Proto struct inside a `MessageView`.
+/// Sized at 56 bytes (fits inside one 64-byte CPU cache line).
+@derive(Copy)
+pub struct StructReader {
+    priv segs: SegmentRef,
+    priv data_byte_offset: u64,
+    priv segment_id: u32,
+    priv pointer_word_offset: u32,
+    priv data_bits: u32,
+    priv nesting_limit: u32,
+    priv pointer_count: u16,
+}
+
+/// Constructs an empty default `StructReader` (0 data bits, 0 pointers).
+@inline(always)
+priv fn StructReader.empty_for(segs: SegmentRef, nesting_limit: u32) -> StructReader {
+    StructReader {
+        segs,
+        data_byte_offset: 0u64,
+        segment_id: 0u32,
+        pointer_word_offset: 0u32,
+        data_bits: 0u32,
+        nesting_limit,
+        pointer_count: 0u16,
+    }
+}
+
+/// Data section length in bits (usually a multiple of 64; may be 1, 8, 16, or 32 when read from a primitive list).
+@inline(always)
+pub fn StructReader.data_bits(s: StructReader) -> u32 {
+    s.data_bits
+}
+
+/// Data section length in 64-bit words (rounded up for sub-word primitive-list elements).
+@inline(always)
+pub fn StructReader.data_words(s: StructReader) -> u16 {
+    round_bits_up_to_words(s.data_bits.to_u64()).to_u16()
+}
+
+/// Number of pointers in the struct's pointer section.
+@inline(always)
+pub fn StructReader.pointer_count(s: StructReader) -> u16 {
+    s.pointer_count
+}
+
+/// Zero-copy slice of the struct's whole data bytes (`data_bits / 8`, or empty if `< 8` bits).
+@inline
+pub fn StructReader.data_bytes(s: StructReader) -> [u8] {
+    let byte_len: u64 = s.data_bits.to_u64() >> 3u64
+    if byte_len == 0u64 {
+        b""
+    } else {
+        s.segs.bytes[s.data_byte_offset..s.data_byte_offset + byte_len]
+    }
+}
+
+/// Reads the boolean at bit index `bit_idx`, XORed with `default`. Returns `default` if out of bounds.
+@inline
+pub fn StructReader.get_bool(s: StructReader, bit_idx: u64, default: bool) -> bool {
+    if bit_idx < s.data_bits.to_u64() {
+        let b: u8 = s.segs.bytes[s.data_byte_offset + (bit_idx >> 3u64)]
+        let raw: bool = ((b >> (bit_idx & 7u64).to_u8()) & 1u8) != 0u8
+        raw != default
+    } else {
+        default
+    }
+}
+
+/// Reads a `u8` at byte slot `slot_idx`, XORed with `default`. Returns `default` if out of bounds.
+@inline
+pub fn StructReader.get_u8(s: StructReader, slot_idx: u64, default: u8) -> u8 {
+    if slot_idx < (s.data_bits.to_u64() >> 3u64) {
+        s.segs.bytes[s.data_byte_offset + slot_idx] ^ default
+    } else {
+        default
+    }
+}
+
+/// Reads an `i8` at byte slot `slot_idx`, XORed with `default`. Returns `default` if out of bounds.
+@inline
+pub fn StructReader.get_i8(s: StructReader, slot_idx: u64, default: i8) -> i8 {
+    s.get_u8(slot_idx, default.to_u8()).to_i8()
+}
+
+/// Reads a little-endian `u16` at 2-byte slot `slot_idx`, XORed with `default`.
+@inline
+pub fn StructReader.get_u16(s: StructReader, slot_idx: u64, default: u16) -> u16 {
+    if slot_idx < (s.data_bits.to_u64() >> 4u64) {
+        std.bytes.load_u16_le(s.segs.bytes, s.data_byte_offset + (slot_idx << 1u64)) ^ default
+    } else {
+        default
+    }
+}
+
+/// Reads a little-endian `i16` at 2-byte slot `slot_idx`, XORed with `default`.
+@inline
+pub fn StructReader.get_i16(s: StructReader, slot_idx: u64, default: i16) -> i16 {
+    s.get_u16(slot_idx, default.to_u16()).to_i16()
+}
+
+/// Reads a little-endian `u32` at 4-byte slot `slot_idx`, XORed with `default`.
+@inline
+pub fn StructReader.get_u32(s: StructReader, slot_idx: u64, default: u32) -> u32 {
+    if slot_idx < (s.data_bits.to_u64() >> 5u64) {
+        std.bytes.load_u32_le(s.segs.bytes, s.data_byte_offset + (slot_idx << 2u64)) ^ default
+    } else {
+        default
+    }
+}
+
+/// Reads a little-endian `i32` at 4-byte slot `slot_idx`, XORed with `default`.
+@inline
+pub fn StructReader.get_i32(s: StructReader, slot_idx: u64, default: i32) -> i32 {
+    s.get_u32(slot_idx, default.to_u32()).to_i32()
+}
+
+/// Reads a little-endian `u64` at 8-byte slot `slot_idx`, XORed with `default`.
+@inline
+pub fn StructReader.get_u64(s: StructReader, slot_idx: u64, default: u64) -> u64 {
+    if slot_idx < (s.data_bits.to_u64() >> 6u64) {
+        std.bytes.load_u64_le(s.segs.bytes, s.data_byte_offset + (slot_idx << 3u64)) ^ default
+    } else {
+        default
+    }
+}
+
+/// Reads a little-endian `i64` at 8-byte slot `slot_idx`, XORed with `default`.
+@inline
+pub fn StructReader.get_i64(s: StructReader, slot_idx: u64, default: i64) -> i64 {
+    s.get_u64(slot_idx, default.to_u64()).to_i64()
+}
+
+/// Reads an IEEE 754 `f32` at 4-byte slot `slot_idx`, XORed with `default`'s bit pattern.
+@inline
+pub fn StructReader.get_f32(s: StructReader, slot_idx: u64, default: f32) -> f32 {
+    std.f32.from_bits(s.get_u32(slot_idx, std.f32.to_bits(default)))
+}
+
+/// Reads an IEEE 754 `f64` at 8-byte slot `slot_idx`, XORed with `default`'s bit pattern.
+@inline
+pub fn StructReader.get_f64(s: StructReader, slot_idx: u64, default: f64) -> f64 {
+    std.f64.from_bits(s.get_u64(slot_idx, std.f64.to_bits(default)))
+}
+
+/// Returns a `PointerReader` for pointer slot `ptr_idx` (null pointer if `ptr_idx >= pointer_count`).
+@inline
+pub fn StructReader.get_pointer(s: StructReader, ptr_idx: u64) -> PointerReader {
+    if ptr_idx < s.pointer_count.to_u64() {
+        PointerReader {
+            segs: s.segs,
+            segment_id: s.segment_id,
+            ptr_word_idx: s.pointer_word_offset + ptr_idx.to_u32(),
+            nesting_limit: s.nesting_limit,
+            is_valid_slot: true,
+        }
+    } else {
+        PointerReader.null_for(s.segs, s.nesting_limit)
+    }
+}
+
+/// True iff pointer slot `ptr_idx` is null or beyond `pointer_count`.
+@inline
+pub fn StructReader.is_null(s: StructReader, ptr_idx: u64) -> bool {
+    s.get_pointer(ptr_idx).is_null()
+}
+
+/// Dereferences pointer slot `ptr_idx` as a nested `StructReader`.
+@inline
+pub fn StructReader.get_struct(s: StructReader, ptr_idx: u64, mut lim: ReadLimiter) -> StructReader fails { CapnpError } {
+    s.get_pointer(ptr_idx).get_struct(mut lim)?
+}
+
+/// Dereferences pointer slot `ptr_idx` as zero-copy validated UTF-8 `Text` bytes (excluding NUL).
+@inline
+pub fn StructReader.get_text(s: StructReader, ptr_idx: u64, mut lim: ReadLimiter) -> [u8] fails { CapnpError } {
+    s.get_pointer(ptr_idx).get_text(mut lim)?
+}
+
+/// Dereferences pointer slot `ptr_idx` as an owned UTF-8 `str`.
+@inline
+pub fn StructReader.get_text_str(s: StructReader, ptr_idx: u64, mut lim: ReadLimiter) -> str fails { CapnpError } {
+    s.get_pointer(ptr_idx).get_text_str(mut lim)?
+}
+
+/// Dereferences pointer slot `ptr_idx` as a zero-copy `Data` byte slice.
+@inline
+pub fn StructReader.get_data(s: StructReader, ptr_idx: u64, mut lim: ReadLimiter) -> [u8] fails { CapnpError } {
+    s.get_pointer(ptr_idx).get_data(mut lim)?
+}
+
+/// Dereferences pointer slot `ptr_idx` as a `ListReader` expecting `expected` element size.
+@inline
+pub fn StructReader.get_list(
+    s: StructReader,
+    ptr_idx: u64,
+    expected: ElementSize,
+    mut lim: ReadLimiter,
+) -> ListReader fails { CapnpError } {
+    s.get_pointer(ptr_idx).get_list(expected, mut lim)?
+}
+
+/// Dereferences pointer slot `ptr_idx` as a struct list (`ElementSize.InlineComposite`).
+@inline
+pub fn StructReader.get_struct_list(s: StructReader, ptr_idx: u64, mut lim: ReadLimiter) -> ListReader fails { CapnpError } {
+    s.get_pointer(ptr_idx).get_list(.InlineComposite, mut lim)?
+}
+
+/// Reads a capability index from pointer slot `ptr_idx`.
+@inline
+pub fn StructReader.get_capability(s: StructReader, ptr_idx: u64) -> u32 fails { CapnpError } {
+    s.get_pointer(ptr_idx).get_capability()?
+}
+
+/// Exposes this struct's pointer section as a `ListReader` of `EightBytesPointer` elements
+/// (mirrors `capnp::raw::get_struct_pointer_section`).
+@inline
+pub fn StructReader.pointer_section_as_list(s: StructReader) -> ListReader {
+    let ptr_byte_off: u64 = if s.pointer_count == 0u16 {
+        0u64
+    } else {
+        let span: Result<(u64, u64), CapnpError> = try segref_span(s.segs, s.segment_id)
+        match span {
+            .Ok((seg_start, _)) => seg_start + (s.pointer_word_offset.to_u64() << 3u64),
+            .Err(_) => 0u64,
+        }
+    }
+    ListReader {
+        segs: s.segs,
+        data_byte_offset: ptr_byte_off,
+        segment_id: s.segment_id,
+        data_word_offset: s.pointer_word_offset,
+        element_count: s.pointer_count.to_u32(),
+        step_bits: 64u32,
+        struct_data_bits: 0u32,
+        nesting_limit: s.nesting_limit,
+        struct_pointer_count: 1u16,
+        element_size: .EightBytesPointer,
+    }
+}
+
+/// Computes the total logical word & capability size of this struct and all reachable children.
+pub fn StructReader.total_size(s: StructReader, mut lim: ReadLimiter) -> MessageSize fails { CapnpError } {
+    let res: MessageSize = MessageSize.new(
+        round_bits_up_to_words(s.data_bits.to_u64()) + s.pointer_count.to_u64(),
+        0u32,
+    )
+    for i in 0u64..s.pointer_count.to_u64() {
+        res = res.add(s.get_pointer(i).total_size(mut lim)?)
+    }
+    res
+}
+
+/// Zero-copy `@derive(Copy)` reader over any Cap'n Proto list (`Empty`..`InlineComposite`).
+/// Sized at 64 bytes (exactly one CPU cache line).
+@derive(Copy)
+pub struct ListReader {
+    priv segs: SegmentRef,
+    priv data_byte_offset: u64,
+    priv segment_id: u32,
+    priv data_word_offset: u32,
+    priv element_count: u32,
+    priv step_bits: u32,
+    priv struct_data_bits: u32,
+    priv nesting_limit: u32,
+    priv struct_pointer_count: u16,
+    priv element_size: ElementSize,
+}
+
+/// Constructs an empty `ListReader` anchored to `segs`.
+@inline(always)
+priv fn ListReader.empty_for(segs: SegmentRef, nesting_limit: u32) -> ListReader {
+    ListReader {
+        segs,
+        data_byte_offset: 0u64,
+        segment_id: 0u32,
+        data_word_offset: 0u32,
+        element_count: 0u32,
+        step_bits: 0u32,
+        struct_data_bits: 0u32,
+        nesting_limit,
+        struct_pointer_count: 0u16,
+        element_size: .Empty,
+    }
+}
+
+/// Number of elements in the list.
+@inline(always)
+pub fn ListReader.len(l: ListReader) -> u32 {
+    l.element_count
+}
+
+/// True iff the list has zero elements.
+@inline(always)
+pub fn ListReader.is_empty(l: ListReader) -> bool {
+    l.element_count == 0u32
+}
+
+/// Wire `ElementSize` of this list (`Empty`..`InlineComposite`).
+@inline(always)
+pub fn ListReader.element_size(l: ListReader) -> ElementSize {
+    l.element_size
+}
+
+/// Element stride in bits.
+@inline(always)
+pub fn ListReader.step_bits(l: ListReader) -> u32 {
+    l.step_bits
+}
+
+/// Zero-copy raw byte slice covering the list payload (`round_bits_up_to_bytes(len * step_bits)`).
+@inline
+pub fn ListReader.raw_bytes(l: ListReader) -> [u8] {
+    if l.element_count == 0u32 || l.step_bits == 0u32 {
+        b""
+    } else {
+        let byte_len: u64 = round_bits_up_to_bytes(l.element_count.to_u64() * l.step_bits.to_u64())
+        l.segs.bytes[l.data_byte_offset..l.data_byte_offset + byte_len]
+    }
+}
+
+/// Reads the boolean at `index` (supports `Bit` lists as well as upgraded struct lists).
+@inline
+pub fn ListReader.get_bool(l: ListReader, index: u32) -> bool fails { CapnpError } {
+    if index >= l.element_count {
+        fail .IndexOutOfBounds { index: index.to_u64(), len: l.element_count.to_u64() }
+    }
+    if l.struct_data_bits < 1u32 {
+        fail .IncompatibleElementSize { expected: .Bit, actual: l.element_size }
+    }
+    let bit_pos: u64 = index.to_u64() * l.step_bits.to_u64()
+    let b: u8 = l.segs.bytes[l.data_byte_offset + (bit_pos >> 3u64)]
+    ((b >> (bit_pos & 7u64).to_u8()) & 1u8) != 0u8
+}
+
+/// Reads a `u8` element at `index`.
+@inline
+pub fn ListReader.get_u8(l: ListReader, index: u32) -> u8 fails { CapnpError } {
+    if index >= l.element_count {
+        fail .IndexOutOfBounds { index: index.to_u64(), len: l.element_count.to_u64() }
+    }
+    if l.struct_data_bits < 8u32 {
+        fail .IncompatibleElementSize { expected: .Byte, actual: l.element_size }
+    }
+    let off: u64 = (index.to_u64() * l.step_bits.to_u64()) >> 3u64
+    l.segs.bytes[l.data_byte_offset + off]
+}
+
+/// Reads an `i8` element at `index`.
+@inline
+pub fn ListReader.get_i8(l: ListReader, index: u32) -> i8 fails { CapnpError } {
+    l.get_u8(index)?.to_i8()
+}
+
+/// Reads a little-endian `u16` element at `index`.
+@inline
+pub fn ListReader.get_u16(l: ListReader, index: u32) -> u16 fails { CapnpError } {
+    if index >= l.element_count {
+        fail .IndexOutOfBounds { index: index.to_u64(), len: l.element_count.to_u64() }
+    }
+    if l.struct_data_bits < 16u32 {
+        fail .IncompatibleElementSize { expected: .TwoBytes, actual: l.element_size }
+    }
+    let off: u64 = (index.to_u64() * l.step_bits.to_u64()) >> 3u64
+    std.bytes.load_u16_le(l.segs.bytes, l.data_byte_offset + off)
+}
+
+/// Reads a little-endian `i16` element at `index`.
+@inline
+pub fn ListReader.get_i16(l: ListReader, index: u32) -> i16 fails { CapnpError } {
+    l.get_u16(index)?.to_i16()
+}
+
+/// Reads a little-endian `u32` element at `index`.
+@inline
+pub fn ListReader.get_u32(l: ListReader, index: u32) -> u32 fails { CapnpError } {
+    if index >= l.element_count {
+        fail .IndexOutOfBounds { index: index.to_u64(), len: l.element_count.to_u64() }
+    }
+    if l.struct_data_bits < 32u32 {
+        fail .IncompatibleElementSize { expected: .FourBytes, actual: l.element_size }
+    }
+    let off: u64 = (index.to_u64() * l.step_bits.to_u64()) >> 3u64
+    std.bytes.load_u32_le(l.segs.bytes, l.data_byte_offset + off)
+}
+
+/// Reads a little-endian `i32` element at `index`.
+@inline
+pub fn ListReader.get_i32(l: ListReader, index: u32) -> i32 fails { CapnpError } {
+    l.get_u32(index)?.to_i32()
+}
+
+/// Reads a little-endian `u64` element at `index`.
+@inline
+pub fn ListReader.get_u64(l: ListReader, index: u32) -> u64 fails { CapnpError } {
+    if index >= l.element_count {
+        fail .IndexOutOfBounds { index: index.to_u64(), len: l.element_count.to_u64() }
+    }
+    if l.struct_data_bits < 64u32 {
+        fail .IncompatibleElementSize { expected: .EightBytesNonPointer, actual: l.element_size }
+    }
+    let off: u64 = (index.to_u64() * l.step_bits.to_u64()) >> 3u64
+    std.bytes.load_u64_le(l.segs.bytes, l.data_byte_offset + off)
+}
+
+/// Reads a little-endian `i64` element at `index`.
+@inline
+pub fn ListReader.get_i64(l: ListReader, index: u32) -> i64 fails { CapnpError } {
+    l.get_u64(index)?.to_i64()
+}
+
+/// Reads an IEEE 754 `f32` element at `index`.
+@inline
+pub fn ListReader.get_f32(l: ListReader, index: u32) -> f32 fails { CapnpError } {
+    std.f32.from_bits(l.get_u32(index)?)
+}
+
+/// Reads an IEEE 754 `f64` element at `index`.
+@inline
+pub fn ListReader.get_f64(l: ListReader, index: u32) -> f64 fails { CapnpError } {
+    std.f64.from_bits(l.get_u64(index)?)
+}
+
+/// Views element `index` as a `StructReader` (works for `InlineComposite` struct lists and
+/// schema-upgraded primitive/pointer lists).
+@inline
+pub fn ListReader.get_struct(l: ListReader, index: u32) -> StructReader fails { CapnpError } {
+    if index >= l.element_count {
+        fail .IndexOutOfBounds { index: index.to_u64(), len: l.element_count.to_u64() }
+    }
+    if l.element_size == .Bit {
+        fail .FoundBitListWhereStructListWasExpected
+    }
+    let elem_byte_off: u64 = (index.to_u64() * l.step_bits.to_u64()) >> 3u64
+    let elem_word_off: u32 = (elem_byte_off >> 3u64).to_u32()
+    let ptr_word_off: u32 = l.data_word_offset + elem_word_off + (l.struct_data_bits >> 6u32)
+    let child_nest: u32 = if l.nesting_limit > 0u32 { l.nesting_limit - 1u32 } else { 0u32 }
+    StructReader {
+        segs: l.segs,
+        data_byte_offset: l.data_byte_offset + elem_byte_off,
+        segment_id: l.segment_id,
+        pointer_word_offset: ptr_word_off,
+        data_bits: l.struct_data_bits,
+        nesting_limit: child_nest,
+        pointer_count: l.struct_pointer_count,
+    }
+}
+
+/// Returns a `PointerReader` for element `index` in a pointer list (`EightBytesPointer`) or
+/// the first pointer of element `index` in an upgraded `InlineComposite` struct list.
+@inline
+pub fn ListReader.get_pointer(l: ListReader, index: u32) -> PointerReader fails { CapnpError } {
+    if index >= l.element_count {
+        fail .IndexOutOfBounds { index: index.to_u64(), len: l.element_count.to_u64() }
+    }
+    if l.struct_pointer_count == 0u16 {
+        fail .IncompatibleElementSize { expected: .EightBytesPointer, actual: l.element_size }
+    }
+    let step_words: u32 = l.step_bits >> 6u32
+    let data_words: u32 = l.struct_data_bits >> 6u32
+    let ptr_word: u32 = l.data_word_offset + index * step_words + data_words
+    PointerReader {
+        segs: l.segs,
+        segment_id: l.segment_id,
+        ptr_word_idx: ptr_word,
+        nesting_limit: l.nesting_limit,
+        is_valid_slot: true,
+    }
+}
+
+/// Reads pointer element `index` as zero-copy validated UTF-8 `Text` bytes.
+@inline
+pub fn ListReader.get_text(l: ListReader, index: u32, mut lim: ReadLimiter) -> [u8] fails { CapnpError } {
+    l.get_pointer(index)?.get_text(mut lim)?
+}
+
+/// Reads pointer element `index` as an owned UTF-8 `str`.
+@inline
+pub fn ListReader.get_text_str(l: ListReader, index: u32, mut lim: ReadLimiter) -> str fails { CapnpError } {
+    l.get_pointer(index)?.get_text_str(mut lim)?
+}
+
+/// Reads pointer element `index` as a zero-copy `Data` slice.
+@inline
+pub fn ListReader.get_data(l: ListReader, index: u32, mut lim: ReadLimiter) -> [u8] fails { CapnpError } {
+    l.get_pointer(index)?.get_data(mut lim)?
+}
+
+/// Reads pointer element `index` as a nested `ListReader` (`List(List(T))`).
+@inline
+pub fn ListReader.get_sub_list(
+    l: ListReader,
+    index: u32,
+    expected: ElementSize,
+    mut lim: ReadLimiter,
+) -> ListReader fails { CapnpError } {
+    l.get_pointer(index)?.get_list(expected, mut lim)?
+}
+
+/// Reads pointer element `index` as a nested `StructReader`.
+@inline
+pub fn ListReader.get_sub_struct(l: ListReader, index: u32, mut lim: ReadLimiter) -> StructReader fails { CapnpError } {
+    l.get_pointer(index)?.get_struct(mut lim)?
+}
+
+/// Reads pointer element `index` as a capability index.
+@inline
+pub fn ListReader.get_capability(l: ListReader, index: u32) -> u32 fails { CapnpError } {
+    l.get_pointer(index)?.get_capability()?
+}

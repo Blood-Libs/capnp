@@ -1,0 +1,469 @@
+/// Cap'n Proto standard multi-segment stream framing, anti-amplification `ReaderOptions`
+/// and `ReadLimiter`, zero-allocation `MessageView`, and owned `OwnedMessage`.
+///
+/// Stream framing wire layout (little-endian):
+/// - `u32`: `segment_count - 1` (`0` means 1 segment; rejected if `>= 512`)
+/// - `u32[segment_count]`: size of each segment in 64-bit words
+/// - optional `u32` zero padding when `segment_count` is even (aligns data start to 8 bytes)
+/// - concatenated segment bodies (`segment_words[i] * 8` bytes each)
+namespace capnp
+
+/// Security and resource limits applied when reading or validating a Cap'n Proto message.
+@derive(Copy, Eq, Show)
+pub struct ReaderOptions {
+    /// Maximum cumulative 64-bit words that may be dereferenced across a traversal
+    /// (`std.u64.MAX` disables traversal limiting). Default: `8 * 1024 * 1024` (64 MiB).
+    pub traversal_limit_in_words: u64,
+    /// Maximum nested pointer dereference depth (protects against cycles and deep recursion).
+    /// Default: `64`.
+    pub nesting_limit: u32,
+}
+
+/// Default security options (`8 Mi` words traversal limit, `64` nesting depth).
+@inline(always)
+pub fn ReaderOptions.default() -> ReaderOptions {
+    ReaderOptions {
+        traversal_limit_in_words: DEFAULT_TRAVERSAL_LIMIT_WORDS,
+        nesting_limit: DEFAULT_NESTING_LIMIT,
+    }
+}
+
+/// Constructs `ReaderOptions` with explicit `traversal_limit_in_words` and `nesting_limit`.
+@inline(always)
+pub fn ReaderOptions.new(traversal_limit_in_words: u64, nesting_limit: u32) -> ReaderOptions {
+    ReaderOptions {
+        traversal_limit_in_words,
+        nesting_limit,
+    }
+}
+
+/// `ReaderOptions` with no traversal word limit (`std.u64.MAX`) and default nesting limit (`64`).
+@inline(always)
+pub fn ReaderOptions.unlimited() -> ReaderOptions {
+    ReaderOptions {
+        traversal_limit_in_words: std.u64.MAX,
+        nesting_limit: DEFAULT_NESTING_LIMIT,
+    }
+}
+
+/// Stack-allocated, zero-allocation traversal budget tracker shared via `mut` across a message walk.
+///
+/// Debiting every dereferenced struct, list, far landing pad, and virtual `Void`/empty-struct list
+/// element from one shared `ReadLimiter` stops DAG/amplification attacks in O(limit) time with zero
+/// heap allocations.
+@derive(Copy, Eq, Show)
+pub struct ReadLimiter {
+    priv remaining_words: u64,
+    priv enforced: bool,
+}
+
+/// Creates a `ReadLimiter` initialized from `opts.traversal_limit_in_words`.
+@inline(always)
+pub fn ReadLimiter.from_options(opts: ReaderOptions) -> ReadLimiter {
+    if opts.traversal_limit_in_words == std.u64.MAX {
+        ReadLimiter { remaining_words: std.u64.MAX, enforced: false }
+    } else {
+        ReadLimiter { remaining_words: opts.traversal_limit_in_words, enforced: true }
+    }
+}
+
+/// Creates an enforced `ReadLimiter` with an explicit word budget.
+@inline(always)
+pub fn ReadLimiter.new(limit_words: u64) -> ReadLimiter {
+    ReadLimiter { remaining_words: limit_words, enforced: true }
+}
+
+/// Creates an unenforced `ReadLimiter`.
+@inline(always)
+pub fn ReadLimiter.unlimited() -> ReadLimiter {
+    ReadLimiter { remaining_words: std.u64.MAX, enforced: false }
+}
+
+/// Remaining word budget (returns `std.u64.MAX` when unlimited).
+@inline(always)
+pub fn ReadLimiter.remaining(l: ReadLimiter) -> u64 {
+    l.remaining_words
+}
+
+/// True iff traversal limiting is enforced on this limiter.
+@inline(always)
+pub fn ReadLimiter.is_enforced(l: ReadLimiter) -> bool {
+    l.enforced
+}
+
+/// Charges `words` against the traversal budget, failing with `ReadLimitExceeded` if exhausted.
+@inline(always)
+pub fn ReadLimiter.charge(mut l: ReadLimiter, words: u64) fails { CapnpError } {
+    if !l.enforced {
+        return ()
+    }
+    if words > l.remaining_words {
+        fail .ReadLimitExceeded
+    }
+    l.remaining_words -= words
+}
+
+/// Computes the 8-byte-aligned byte length of a standard stream framing header for `segment_count`
+/// segments (`((segment_count / 2) + 1) * 8`).
+@inline(always)
+pub fn header_byte_len(segment_count: u64) -> u64 {
+    ((segment_count >> 1u64) + 1u64) << 3u64
+}
+
+/// Compact 24-byte zero-copy segment table view shared by `MessageView`, `PointerReader`,
+/// `StructReader`, and `ListReader` (keeps every `@derive(Copy)` reader `<= 64` bytes — one cache line).
+@derive(Copy)
+priv struct SegmentRef {
+    bytes: [u8],
+    segment_count: u32,
+    data_offset: u32,
+}
+
+/// Returns `(byte_offset_in_slice, length_in_words)` for segment `seg_id` with zero heap allocations.
+@inline
+priv fn segref_span(s: SegmentRef, seg_id: u32) -> (u64, u64) fails { CapnpError } {
+    if seg_id >= s.segment_count {
+        fail .InvalidSegmentId { id: seg_id }
+    }
+    let d_off: u64 = s.data_offset.to_u64()
+    if s.segment_count == 1u32 {
+        return (d_off, (s.bytes.len() - d_off) >> 3u64)
+    }
+    let idx: u64 = seg_id.to_u64()
+    let byte_off: u64 = d_off
+    for i in 0u64..idx {
+        let seg_w: u64 = std.bytes.load_u32_le(s.bytes, 4u64 + (i << 2u64)).to_u64()
+        byte_off += seg_w << 3u64
+    }
+    let len_words: u64 = std.bytes.load_u32_le(s.bytes, 4u64 + (idx << 2u64)).to_u64()
+    (byte_off, len_words)
+}
+
+/// Zero-copy, zero-allocation `@derive(Copy)` view over a validated Cap'n Proto message slice.
+///
+/// Supports both standard multi-segment framed messages (`read_message_from_flat_slice`) and raw
+/// single-segment word slices (`MessageView.from_single_segment`) without heap-allocating a segment
+/// offset table: single-segment messages resolve in O(1), and multi-segment messages resolve
+/// segment bounds directly from the validated framing header.
+@derive(Copy)
+pub struct MessageView {
+    priv segs: SegmentRef,
+    priv options: ReaderOptions,
+}
+
+/// Wraps a raw single-segment slice of 64-bit little-endian Cap'n Proto words (no framing header)
+/// as a `MessageView` with zero heap allocations.
+@inline
+pub fn MessageView.from_single_segment(segment_bytes: [u8], opts: ReaderOptions) -> MessageView fails { CapnpError } {
+    let n: u64 = segment_bytes.len()
+    if (n & 7u64) != 0u64 {
+        fail .UnalignedWordLength { len: n }
+    }
+    let words: u64 = n >> 3u64
+    if opts.traversal_limit_in_words != std.u64.MAX && words > opts.traversal_limit_in_words {
+        fail .MessageTooLarge { words, limit: opts.traversal_limit_in_words }
+    }
+    MessageView {
+        segs: SegmentRef {
+            bytes: segment_bytes,
+            segment_count: 1u32,
+            data_offset: 0u32,
+        },
+        options: opts,
+    }
+}
+
+/// Returns the underlying byte slice covered by this message view (including framing header if framed).
+@inline(always)
+pub fn MessageView.as_bytes(v: MessageView) -> [u8] {
+    v.segs.bytes
+}
+
+/// Number of segments in the message (`>= 1`).
+@inline(always)
+pub fn MessageView.segment_count(v: MessageView) -> u64 {
+    v.segs.segment_count.to_u64()
+}
+
+/// Total payload words across all segments (excluding framing header words).
+@inline(always)
+pub fn MessageView.size_in_words(v: MessageView) -> u64 {
+    (v.segs.bytes.len() - v.segs.data_offset.to_u64()) >> 3u64
+}
+
+/// Total bytes consumed by this message (framing header + all segment bodies).
+@inline(always)
+pub fn MessageView.consumed_bytes(v: MessageView) -> u64 {
+    v.segs.bytes.len()
+}
+
+/// Returns the `ReaderOptions` configured on this view.
+@inline(always)
+pub fn MessageView.options(v: MessageView) -> ReaderOptions {
+    v.options
+}
+
+/// Creates a fresh `ReadLimiter` initialized from this view's `ReaderOptions`.
+@inline(always)
+pub fn MessageView.new_limiter(v: MessageView) -> ReadLimiter {
+    ReadLimiter.from_options(v.options)
+}
+
+/// Returns `(byte_offset_in_view, length_in_words)` for segment `seg_id` with zero heap allocations.
+@inline
+pub fn MessageView.segment_span(v: MessageView, seg_id: u32) -> (u64, u64) fails { CapnpError } {
+    segref_span(v.segs, seg_id)?
+}
+
+/// Returns a zero-copy byte slice of segment `seg_id`.
+@inline
+pub fn MessageView.segment_bytes(v: MessageView, seg_id: u32) -> [u8] fails { CapnpError } {
+    let (start, len_words) = segref_span(v.segs, seg_id)?
+    v.segs.bytes[start..start + (len_words << 3u64)]
+}
+
+/// Validates and parses one standard-framed Cap'n Proto message from the front of `bytes` with
+/// zero copies and zero heap allocations, returning `(MessageView, trailing_bytes)`.
+pub fn take_message_from_flat_slice(bytes: [u8], opts: ReaderOptions) -> (MessageView, [u8]) fails { CapnpError } {
+    let n: u64 = bytes.len()
+    if n == 0u64 {
+        fail .EmptySlice
+    }
+    if n < BYTES_PER_WORD {
+        fail .MessageEndsPrematurely { expected_words: 1u64, actual_words: 0u64 }
+    }
+    let seg_count_minus_1: u32 = std.bytes.load_u32_le(bytes, 0u64)
+    let seg_count: u64 = seg_count_minus_1.to_u64() + 1u64
+    if seg_count == 0u64 || seg_count >= MAX_SEGMENTS_COUNT {
+        fail .InvalidNumberOfSegments { count: seg_count }
+    }
+    let data_offset: u64 = header_byte_len(seg_count)
+    if n < data_offset {
+        fail .MessageEndsPrematurely {
+            expected_words: data_offset >> 3u64,
+            actual_words: n >> 3u64,
+        }
+    }
+    let max_safe_words: u64 = std.u64.MAX >> 3u64
+    let total_words: u64 = 0u64
+    let first_seg_words: u64 = std.bytes.load_u32_le(bytes, 4u64).to_u64()
+    total_words = first_seg_words
+    for i in 1u64..seg_count {
+        let seg_w: u64 = std.bytes.load_u32_le(bytes, 4u64 + (i << 2u64)).to_u64()
+        if seg_w > max_safe_words - total_words {
+            fail .MessageSizeOverflow
+        }
+        total_words += seg_w
+    }
+    if opts.traversal_limit_in_words != std.u64.MAX && total_words > opts.traversal_limit_in_words {
+        fail .MessageTooLarge {
+            words: total_words,
+            limit: opts.traversal_limit_in_words,
+        }
+    }
+    let total_body_bytes: u64 = total_words << 3u64
+    let remaining_bytes: u64 = n - data_offset
+    if remaining_bytes < total_body_bytes {
+        fail .MessageEndsPrematurely {
+            expected_words: total_words,
+            actual_words: remaining_bytes >> 3u64,
+        }
+    }
+    let msg_len: u64 = data_offset + total_body_bytes
+    let view: MessageView = MessageView {
+        segs: SegmentRef {
+            bytes: bytes[0u64..msg_len],
+            segment_count: seg_count.to_u32(),
+            data_offset: data_offset.to_u32(),
+        },
+        options: opts,
+    }
+    (view, bytes[msg_len..n])
+}
+
+/// Validates and parses a standard-framed Cap'n Proto message from `bytes` with zero copies and
+/// zero heap allocations. Trailing bytes after the message are permitted (use
+/// `take_message_from_flat_slice` to recover them).
+@inline
+pub fn read_message_from_flat_slice(bytes: [u8], opts: ReaderOptions) -> MessageView fails { CapnpError } {
+    let (view, _) = take_message_from_flat_slice(bytes, opts)?
+    view
+}
+
+/// Owns the backing buffer of a validated framed Cap'n Proto message (e.g., produced by
+/// `read_packed_message`), exposing zero-copy `MessageView` access via `.view()`.
+pub struct OwnedMessage {
+    priv bytes: Vec<u8>,
+    priv segment_count: u32,
+    priv data_offset: u32,
+    priv total_words: u64,
+    priv options: ReaderOptions,
+}
+
+/// Builds an `OwnedMessage` from an owned framed message buffer after validating its segment table.
+pub fn OwnedMessage.from_bytes(move bytes: Vec<u8>, opts: ReaderOptions) -> OwnedMessage fails { CapnpError } {
+    let (seg_count, data_offset, total_words) = {
+        let v: MessageView = read_message_from_flat_slice(bytes.view_of(), opts)?
+        (v.segs.segment_count, v.segs.data_offset, v.size_in_words())
+    }
+    OwnedMessage {
+        bytes,
+        segment_count: seg_count,
+        data_offset,
+        total_words,
+        options: opts,
+    }
+}
+
+/// Borrows a zero-copy, zero-allocation `MessageView` over this `OwnedMessage`.
+@inline(always)
+pub fn OwnedMessage.view(m: OwnedMessage) -> MessageView {
+    let msg_len: u64 = m.data_offset.to_u64() + (m.total_words << 3u64)
+    MessageView {
+        segs: SegmentRef {
+            bytes: m.bytes.view_of()[0u64..msg_len],
+            segment_count: m.segment_count,
+            data_offset: m.data_offset,
+        },
+        options: m.options,
+    }
+}
+
+/// Borrows the raw framed bytes of this `OwnedMessage`.
+@inline(always)
+pub fn OwnedMessage.as_bytes(m: OwnedMessage) -> [u8] {
+    m.bytes.view_of()
+}
+
+/// Consumes this `OwnedMessage` and returns its backing `Vec<u8>`.
+@inline(always)
+pub fn OwnedMessage.into_bytes(move m: OwnedMessage) -> Vec<u8> {
+    m.bytes
+}
+
+/// Number of segments in this owned message.
+@inline(always)
+pub fn OwnedMessage.segment_count(m: OwnedMessage) -> u64 {
+    m.segment_count.to_u64()
+}
+
+/// Total payload words across all segments (excluding framing header words).
+@inline(always)
+pub fn OwnedMessage.size_in_words(m: OwnedMessage) -> u64 {
+    m.total_words
+}
+
+/// Returns the total serialized size in 64-bit words (header + all segments) for `builder`.
+pub fn compute_serialized_size_in_words(builder: MessageBuilder) -> u64 {
+    let seg_count: u64 = builder.segment_count()
+    let header_words: u64 = (seg_count >> 1u64) + 1u64
+    header_words + builder.total_words()
+}
+
+/// Appends the standard framed wire representation of `builder` to `out`.
+pub fn write_message_into(builder: MessageBuilder, mut out: Vec<u8>) {
+    let seg_count: u64 = builder.segment_count()
+    let total_bytes: u64 = compute_serialized_size_in_words(builder) << 3u64
+    out.reserve(total_bytes)
+
+    // Segment count - 1 (u32 LE)
+    out.push_u32_le((seg_count - 1u64).to_u32())
+    // Each segment length in words (u32 LE)
+    for i in 0u64..seg_count {
+        out.push_u32_le(builder.segment_words(i.to_u32()))
+    }
+    // Optional 4-byte zero padding when segment_count is even
+    if (seg_count & 1u64) == 0u64 {
+        out.push_u32_le(0u32)
+    }
+    // Segment bodies
+    for i in 0u64..seg_count {
+        out.push_bytes(builder.segment_bytes(i.to_u32()))
+    }
+}
+
+/// Serializes `builder` into a fresh standard-framed `Vec<u8>`.
+pub fn write_message_to_bytes(builder: MessageBuilder) -> Vec<u8> {
+    let total_bytes: u64 = compute_serialized_size_in_words(builder) << 3u64
+    let out: Vec<u8> = Vec.with_capacity<u8>(total_bytes)
+    write_message_into(builder, mut out)
+    out
+}
+
+/// Serializes `builder` into a standard-framed `Vec<u64>` of little-endian 64-bit Cap'n Proto words.
+pub fn write_message_to_words(builder: MessageBuilder) -> Vec<u64> {
+    let raw: Vec<u8> = write_message_to_bytes(builder)
+    let word_count: u64 = raw.len() >> 3u64
+    let words: Vec<u64> = Vec.with_capacity<u64>(word_count)
+    let raw_slice: [u8] = raw.view_of()
+    for i in 0u64..word_count {
+        words.push(std.bytes.load_u64_le(raw_slice, i << 3u64))
+    }
+    words
+}
+
+/// Frames raw segment byte buffers (each a multiple of 8 bytes) into a standard-framed `Vec<u8>`.
+pub fn write_segments_to_bytes(segments: Vec<Vec<u8>>) -> Vec<u8> fails { CapnpError } {
+    let seg_count: u64 = segments.len()
+    if seg_count == 0u64 || seg_count >= MAX_SEGMENTS_COUNT {
+        fail .InvalidNumberOfSegments { count: seg_count }
+    }
+    let body_bytes: u64 = 0u64
+    for i in 0u64..seg_count {
+        let slen: u64 = segments[i].len()
+        if (slen & 7u64) != 0u64 {
+            fail .UnalignedWordLength { len: slen }
+        }
+        body_bytes += slen
+    }
+    let hdr_bytes: u64 = header_byte_len(seg_count)
+    let out: Vec<u8> = Vec.with_capacity<u8>(hdr_bytes + body_bytes)
+    out.push_u32_le((seg_count - 1u64).to_u32())
+    for i in 0u64..seg_count {
+        out.push_u32_le((segments[i].len() >> 3u64).to_u32())
+    }
+    if (seg_count & 1u64) == 0u64 {
+        out.push_u32_le(0u32)
+    }
+    for i in 0u64..seg_count {
+        out.push_bytes(segments[i].view_of())
+    }
+    out
+}
+
+/// Converts a slice of little-endian 64-bit Cap'n Proto words into a byte vector.
+pub fn words_to_bytes(words: [u64]) -> Vec<u8> {
+    let n: u64 = words.len()
+    let out: Vec<u8> = Vec.with_capacity<u8>(n << 3u64)
+    for i in 0u64..n {
+        out.push_u64_le(words[i])
+    }
+    out
+}
+
+/// Converts an 8-byte-aligned byte slice into a `Vec<u64>` of little-endian 64-bit words.
+pub fn bytes_to_words(bytes: [u8]) -> Vec<u64> fails { CapnpError } {
+    let n: u64 = bytes.len()
+    if (n & 7u64) != 0u64 {
+        fail .UnalignedWordLength { len: n }
+    }
+    let count: u64 = n >> 3u64
+    let out: Vec<u64> = Vec.with_capacity<u64>(count)
+    for i in 0u64..count {
+        out.push(std.bytes.load_u64_le(bytes, i << 3u64))
+    }
+    out
+}
+
+/// Convenience helper mirroring `capnp::word(b0..b7)` for constructing a 64-bit little-endian word.
+@inline(always)
+pub fn word(b0: u8, b1: u8, b2: u8, b3: u8, b4: u8, b5: u8, b6: u8, b7: u8) -> u64 {
+    b0.to_u64()
+        | (b1.to_u64() << 8u64)
+        | (b2.to_u64() << 16u64)
+        | (b3.to_u64() << 24u64)
+        | (b4.to_u64() << 32u64)
+        | (b5.to_u64() << 40u64)
+        | (b6.to_u64() << 48u64)
+        | (b7.to_u64() << 56u64)
+}

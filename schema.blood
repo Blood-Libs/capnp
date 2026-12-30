@@ -1,0 +1,1072 @@
+/// Lightweight `.capnp` schema parser and official Cap'n Proto struct layout calculator.
+///
+/// Parses essential `.capnp` declarations (`@0x...;` file ID, `struct`, `enum`, `union`,
+/// `group`, `const`, `using`, annotations, default values, nested declarations) and computes
+/// exact Cap'n Proto data-word and pointer-section layouts (`StructLayout`, `FieldLayout`)
+/// for inspection, debugging, and schema-driven zero-copy reading/building.
+namespace capnp
+
+/// Cap'n Proto schema type expression.
+@derive(Eq, Show)
+pub enum SchemaType {
+    Void,
+    Bool,
+    Int8,
+    Int16,
+    Int32,
+    Int64,
+    UInt8,
+    UInt16,
+    UInt32,
+    UInt64,
+    Float32,
+    Float64,
+    Text,
+    Data,
+    AnyPointer,
+    List { element: Box<SchemaType> },
+    Named { name: str },
+}
+
+/// Default or constant literal parsed from a `.capnp` schema.
+@derive(Eq, Show)
+pub enum SchemaValue {
+    Void,
+    Bool { value: bool },
+    Int { value: i64 },
+    Uint { value: u64 },
+    Float { value: f64 },
+    Text { value: str },
+    Ident { name: str },
+    Raw { expr: str },
+}
+
+/// Whether a field occupies the struct's data section, pointer section, or zero bits.
+@derive(Copy, Eq, Show)
+pub enum FieldSlotKind {
+    Void,
+    Data,
+    Pointer,
+}
+
+/// Computed wire layout of a single struct field (ready to pass to `StructReader`/`StructBuilder`).
+@derive(Eq, Show)
+pub struct FieldLayout {
+    pub name: str,
+    pub ordinal: u32,
+    pub field_type: SchemaType,
+    pub slot_kind: FieldSlotKind,
+    /// Bit/element/pointer index matching `StructReader.get_*` and `StructBuilder.set_*`:
+    /// - `Bool`: bit index (`0..64*data_words`)
+    /// - `Int8`/`UInt8`: byte index
+    /// - `Int16`/`UInt16`/`Enum`: 2-byte slot index
+    /// - `Int32`/`UInt32`/`Float32`: 4-byte slot index
+    /// - `Int64`/`UInt64`/`Float64`: 8-byte word index
+    /// - `Pointer`: pointer section index (`0..pointer_count`)
+    pub slot_offset: u32,
+    /// Bit width of the field in the data section (`0` for `Void` and `Pointer`).
+    pub bit_width: u32,
+    /// Discriminant value if this field belongs to a union.
+    pub discriminant_value: Option<u16>,
+    /// Optional explicit default value declared in the schema.
+    pub default_value: Option<SchemaValue>,
+    /// Optional enclosing group/union name (`""` for top-level struct fields).
+    pub group_name: str,
+}
+
+/// Computed wire layout of a parsed Cap'n Proto `struct`.
+@derive(Eq, Show)
+pub struct StructLayout {
+    pub name: str,
+    pub id: Option<u64>,
+    pub size: StructSize,
+    pub discriminant_offset_u16: Option<u32>,
+    pub fields: Vec<FieldLayout>,
+}
+
+/// Finds a field layout by name inside `StructLayout`.
+pub fn StructLayout.find_field(s: StructLayout, name: str) -> Option<view FieldLayout> {
+    let n: u64 = s.fields.len()
+    for i in 0u64..n {
+        if s.fields[i].name == name {
+            return s.fields.get_view(i)
+        }
+    }
+    .None
+}
+
+/// Parsed `enum` declaration.
+@derive(Eq, Show)
+pub struct EnumDecl {
+    pub name: str,
+    pub id: Option<u64>,
+    pub enumerants: Vec<EnumerantDecl>,
+}
+
+/// One enumerant inside a Cap'n Proto `enum`.
+@derive(Eq, Show)
+pub struct EnumerantDecl {
+    pub name: str,
+    pub ordinal: u16,
+}
+
+/// Parsed `const` declaration.
+@derive(Eq, Show)
+pub struct ConstDecl {
+    pub name: str,
+    pub value_type: SchemaType,
+    pub value: SchemaValue,
+}
+
+/// Parsed `using` alias/import declaration.
+@derive(Eq, Show)
+pub struct UsingDecl {
+    pub alias: str,
+    pub target: str,
+}
+
+/// Complete parsed `.capnp` schema file with computed struct layouts.
+@derive(Eq, Show)
+pub struct SchemaFile {
+    pub file_id: Option<u64>,
+    pub usings: Vec<UsingDecl>,
+    pub consts: Vec<ConstDecl>,
+    pub enums: Vec<EnumDecl>,
+    pub structs: Vec<StructLayout>,
+}
+
+/// Finds a computed `StructLayout` by name (including qualified nested names like `Outer.Inner`).
+pub fn SchemaFile.find_struct(sf: SchemaFile, name: str) -> Option<view StructLayout> {
+    let n: u64 = sf.structs.len()
+    for i in 0u64..n {
+        if sf.structs[i].name == name {
+            return sf.structs.get_view(i)
+        }
+    }
+    .None
+}
+
+/// Finds an `EnumDecl` by name.
+pub fn SchemaFile.find_enum(sf: SchemaFile, name: str) -> Option<view EnumDecl> {
+    let n: u64 = sf.enums.len()
+    for i in 0u64..n {
+        if sf.enums[i].name == name {
+            return sf.enums.get_view(i)
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Internal AST for raw parsed struct members prior to layout calculation
+// ---------------------------------------------------------------------------
+
+priv struct RawField {
+    name: str,
+    ordinal: u32,
+    field_type: SchemaType,
+    default_value: Option<SchemaValue>,
+    group_name: str,
+    in_union: bool,
+    union_id: u32,
+}
+
+priv struct RawStruct {
+    name: str,
+    id: Option<u64>,
+    fields: Vec<RawField>,
+    has_union: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Lexer & Recursive-Descent Parser
+// ---------------------------------------------------------------------------
+
+priv const MAX_SCHEMA_DEPTH: u32 = 32u32
+
+priv struct SchemaParser {
+    src: view str,
+    pos: u64,
+    line: u64,
+    col: u64,
+    depth: u32,
+    file_id: Option<u64>,
+    usings: Vec<UsingDecl>,
+    consts: Vec<ConstDecl>,
+    enums: Vec<EnumDecl>,
+    raw_structs: Vec<RawStruct>,
+}
+
+priv fn SchemaParser.new(src: view str) -> SchemaParser {
+    SchemaParser {
+        src,
+        pos: 0u64,
+        line: 1u64,
+        col: 1u64,
+        depth: 0u32,
+        file_id: .None,
+        usings: [],
+        consts: [],
+        enums: [],
+        raw_structs: [],
+    }
+}
+
+@inline
+priv fn sp_err(p: SchemaParser, code: SchemaErrorCode) -> CapnpError {
+    CapnpError.SchemaParseError { line: p.line, col: p.col, code }
+}
+
+@inline
+priv fn sp_eof(p: SchemaParser) -> bool {
+    p.pos >= p.src.len()
+}
+
+@inline
+priv fn sp_peek(p: SchemaParser) -> u8 {
+    if p.pos < p.src.len() { p.src.byte(p.pos) } else { 0u8 }
+}
+
+@inline
+priv fn sp_advance(mut p: SchemaParser) -> u8 {
+    let b: u8 = p.src.byte(p.pos)
+    p.pos += 1u64
+    if b == '\n' {
+        p.line += 1u64
+        p.col = 1u64
+    } else {
+        p.col += 1u64
+    }
+    b
+}
+
+@inline
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+@inline
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+@inline
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+@inline
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+@inline
+priv fn hex_val(b: u8) -> Option<u64> {
+    if b >= '0' && b <= '9' { .Some((b - '0').to_u64()) }
+    else if b >= 'a' && b <= 'f' { .Some((b - 'a' + 10u8).to_u64()) }
+    else if b >= 'A' && b <= 'F' { .Some((b - 'A' + 10u8).to_u64()) }
+    else { .None }
+}
+
+priv fn sp_skip_ws(mut p: SchemaParser) {
+    while !sp_eof(p) {
+        let b: u8 = sp_peek(p)
+        if is_ws(b) {
+            let _ = sp_advance(mut p)
+        } else if b == '#' {
+            while !sp_eof(p) && sp_peek(p) != '\n' {
+                let _ = sp_advance(mut p)
+            }
+        } else {
+            break
+        }
+    }
+}
+
+priv fn sp_expect_byte(mut p: SchemaParser, want: u8, code: SchemaErrorCode) fails { CapnpError } {
+    sp_skip_ws(mut p)
+    if sp_eof(p) || sp_peek(p) != want {
+        fail sp_err(p, code)
+    }
+    let _ = sp_advance(mut p)
+}
+
+priv fn sp_read_ident(mut p: SchemaParser) -> str fails { CapnpError } {
+    sp_skip_ws(mut p)
+    if sp_eof(p) || !is_ident_start(sp_peek(p)) {
+        fail sp_err(p, .ExpectedIdentifier)
+    }
+    let start: u64 = p.pos
+    while !sp_eof(p) && is_ident_cont(sp_peek(p)) {
+        let _ = sp_advance(mut p)
+    }
+    p.src[start..p.pos].clone()
+}
+
+priv fn sp_read_qualified_ident(mut p: SchemaParser) -> str fails { CapnpError } {
+    let first: str = sp_read_ident(mut p)?
+    let out: str = first
+    while true {
+        sp_skip_ws(mut p)
+        if !sp_eof(p) && sp_peek(p) == '.' {
+            let _ = sp_advance(mut p)
+            let part: str = sp_read_ident(mut p)?
+            out.push(".")
+            out.push(part)
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn sp_read_hex_u64(mut p: SchemaParser) -> u64 fails { CapnpError } {
+    sp_skip_ws(mut p)
+    if p.pos + 2u64 > p.src.len() || sp_peek(p) != '0' {
+        fail sp_err(p, .InvalidFileId)
+    }
+    let _ = sp_advance(mut p)
+    let xch: u8 = sp_peek(p)
+    if xch != 'x' && xch != 'X' {
+        fail sp_err(p, .InvalidFileId)
+    }
+    let _ = sp_advance(mut p)
+    let acc: u64 = 0u64
+    let digits: u64 = 0u64
+    while !sp_eof(p) {
+        let b: u8 = sp_peek(p)
+        if b == '_' {
+            let _ = sp_advance(mut p)
+            continue
+        }
+        match hex_val(b) {
+            .Some(d) => {
+                if digits >= 16u64 {
+                    fail sp_err(p, .InvalidFileId)
+                }
+                acc = (acc << 4u64) | d
+                digits += 1u64
+                let _ = sp_advance(mut p)
+            },
+            .None => break,
+        }
+    }
+    if digits == 0u64 {
+        fail sp_err(p, .InvalidFileId)
+    }
+    acc
+}
+
+priv fn sp_read_u32_decimal(mut p: SchemaParser) -> u32 fails { CapnpError } {
+    sp_skip_ws(mut p)
+    if sp_eof(p) || !is_digit(sp_peek(p)) {
+        fail sp_err(p, .ExpectedOrdinal)
+    }
+    let acc: u64 = 0u64
+    while !sp_eof(p) && is_digit(sp_peek(p)) {
+        let d: u64 = (sp_advance(mut p) - '0').to_u64()
+        acc = acc * 10u64 + d
+        if acc > std.u32.MAX.to_u64() {
+            fail sp_err(p, .InvalidNumber)
+        }
+    }
+    acc.to_u32()
+}
+
+priv fn sp_read_string(mut p: SchemaParser) -> str fails { CapnpError } {
+    sp_skip_ws(mut p)
+    if sp_eof(p) || sp_peek(p) != '"' {
+        fail sp_err(p, .InvalidString)
+    }
+    let _ = sp_advance(mut p)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    while !sp_eof(p) {
+        let b: u8 = sp_advance(mut p)
+        if b == '"' {
+            return try { out.to_str()? } catch { std.Malformed { .. } => fail sp_err(p, .InvalidString) }
+        }
+        if b == '\\' {
+            if sp_eof(p) { fail sp_err(p, .InvalidString) }
+            let esc: u8 = sp_advance(mut p)
+            match esc {
+                'n' => out.push_byte('\n'),
+                'r' => out.push_byte('\r'),
+                't' => out.push_byte('\t'),
+                '\\' => out.push_byte('\\'),
+                '"' => out.push_byte('"'),
+                '0' => out.push_byte(0u8),
+                _ => out.push_byte(esc),
+            }
+        } else {
+            out.push_byte(b)
+        }
+    }
+    fail sp_err(p, .InvalidString)
+}
+
+/// Skips balanced `(...)`, `[...]`, `{...}` or raw expression tokens up to terminator.
+priv fn sp_skip_balanced(mut p: SchemaParser, open: u8, close: u8) -> str fails { CapnpError } {
+    let start: u64 = p.pos
+    let _ = sp_advance(mut p) // consume `open`
+    let depth: u32 = 1u32
+    while !sp_eof(p) && depth > 0u32 {
+        let b: u8 = sp_peek(p)
+        if b == '"' {
+            let _ = sp_read_string(mut p)?
+        } else if b == '#' {
+            while !sp_eof(p) && sp_peek(p) != '\n' {
+                let _ = sp_advance(mut p)
+            }
+        } else {
+            let _ = sp_advance(mut p)
+            if b == open {
+                if depth >= MAX_SCHEMA_DEPTH { fail sp_err(p, .UnsupportedNestingDepth) }
+                depth += 1u32
+            } else if b == close {
+                depth -= 1u32
+            }
+        }
+    }
+    if depth != 0u32 {
+        fail sp_err(p, .UnexpectedEof)
+    }
+    p.src[start..p.pos].clone()
+}
+
+/// Skips any trailing `$Annot` or `$Annot(...)` annotations.
+priv fn sp_skip_annotations(mut p: SchemaParser) fails { CapnpError } {
+    while true {
+        sp_skip_ws(mut p)
+        if sp_eof(p) || sp_peek(p) != '$' {
+            break
+        }
+        let _ = sp_advance(mut p)
+        let _ = sp_read_qualified_ident(mut p)?
+        sp_skip_ws(mut p)
+        if !sp_eof(p) && sp_peek(p) == '(' {
+            let _ = sp_skip_balanced(mut p, '(', ')')?
+        }
+    }
+}
+
+/// Parses an optional `@0x...` hex declaration ID.
+priv fn sp_opt_decl_id(mut p: SchemaParser) -> Option<u64> fails { CapnpError } {
+    sp_skip_ws(mut p)
+    if !sp_eof(p) && sp_peek(p) == '@' {
+        let _ = sp_advance(mut p)
+        .Some(sp_read_hex_u64(mut p)?)
+    } else {
+        .None
+    }
+}
+
+/// Parses a Cap'n Proto type expression (`UInt32`, `List(Text)`, `MyStruct`, etc.).
+priv fn sp_parse_type(mut p: SchemaParser) -> SchemaType fails { CapnpError } {
+    if p.depth >= MAX_SCHEMA_DEPTH {
+        fail sp_err(p, .UnsupportedNestingDepth)
+    }
+    sp_skip_ws(mut p)
+    let name: str = sp_read_qualified_ident(mut p)?
+    if name == "List" {
+        sp_expect_byte(mut p, '(', .ExpectedParenOpen)?
+        p.depth += 1u32
+        let inner: SchemaType = sp_parse_type(mut p)?
+        p.depth -= 1u32
+        sp_expect_byte(mut p, ')', .ExpectedParenClose)?
+        return .List { element: Box.new<SchemaType>(move inner) }
+    }
+    // Skip optional generic parameters like `Map(Text, UInt32)`
+    sp_skip_ws(mut p)
+    if !sp_eof(p) && sp_peek(p) == '(' {
+        let _ = sp_skip_balanced(mut p, '(', ')')?
+    }
+    if name == "Void" { .Void }
+    else if name == "Bool" { .Bool }
+    else if name == "Int8" { .Int8 }
+    else if name == "Int16" { .Int16 }
+    else if name == "Int32" { .Int32 }
+    else if name == "Int64" { .Int64 }
+    else if name == "UInt8" { .UInt8 }
+    else if name == "UInt16" { .UInt16 }
+    else if name == "UInt32" { .UInt32 }
+    else if name == "UInt64" { .UInt64 }
+    else if name == "Float32" { .Float32 }
+    else if name == "Float64" { .Float64 }
+    else if name == "Text" { .Text }
+    else if name == "Data" { .Data }
+    else if name == "AnyPointer" || name == "AnyStruct" || name == "AnyList" || name == "Capability" { .AnyPointer }
+    else { .Named { name } }
+}
+
+/// Parses a constant or field default value expression.
+priv fn sp_parse_value(mut p: SchemaParser) -> SchemaValue fails { CapnpError } {
+    sp_skip_ws(mut p)
+    if sp_eof(p) {
+        fail sp_err(p, .UnexpectedEof)
+    }
+    let b: u8 = sp_peek(p)
+    if b == '"' {
+        return .Text { value: sp_read_string(mut p)? }
+    }
+    if b == '(' {
+        return .Raw { expr: sp_skip_balanced(mut p, '(', ')')? }
+    }
+    if b == '[' {
+        return .Raw { expr: sp_skip_balanced(mut p, '[', ']')? }
+    }
+    if b == '-' || is_digit(b) {
+        let start: u64 = p.pos
+        let neg: bool = false
+        if b == '-' {
+            neg = true
+            let _ = sp_advance(mut p)
+        }
+        if !sp_eof(p) && sp_peek(p) == '0' && p.pos + 1u64 < p.src.len()
+            && (p.src.byte(p.pos + 1u64) == 'x' || p.src.byte(p.pos + 1u64) == 'X') {
+            let v: u64 = sp_read_hex_u64(mut p)?
+            if neg {
+                return .Int { value: -(v.to_i64()) }
+            }
+            return .Uint { value: v }
+        }
+        let is_float: bool = false
+        while !sp_eof(p) {
+            let c: u8 = sp_peek(p)
+            if is_digit(c) || c == '_' {
+                let _ = sp_advance(mut p)
+            } else if c == '.' || c == 'e' || c == 'E' {
+                is_float = true
+                let _ = sp_advance(mut p)
+                if (c == 'e' || c == 'E') && !sp_eof(p) && (sp_peek(p) == '+' || sp_peek(p) == '-') {
+                    let _ = sp_advance(mut p)
+                }
+            } else {
+                break
+            }
+        }
+        let tok: str = p.src[start..p.pos].clone()
+        if is_float {
+            let fv: f64 = try { std.num.parse_f64(tok)? } catch { std.Malformed { .. } => fail sp_err(p, .InvalidNumber) }
+            return .Float { value: fv }
+        }
+        if neg {
+            let iv: i64 = try { std.num.parse_i64(tok)? } catch {
+                std.Malformed { .. } | std.Overflow { .. } => fail sp_err(p, .InvalidNumber),
+            }
+            return .Int { value: iv }
+        }
+        let uv: u64 = try { std.num.parse_u64(tok)? } catch {
+            std.Malformed { .. } | std.Overflow { .. } => fail sp_err(p, .InvalidNumber),
+        }
+        return .Uint { value: uv }
+    }
+    if is_ident_start(b) {
+        let id: str = sp_read_qualified_ident(mut p)?
+        if id == "true" { return .Bool { value: true } }
+        if id == "false" { return .Bool { value: false } }
+        if id == "void" { return .Void }
+        return .Ident { name: id }
+    }
+    fail sp_err(p, .UnexpectedChar)
+}
+
+priv fn sp_parse_using(mut p: SchemaParser) fails { CapnpError } {
+    sp_skip_ws(mut p)
+    let start: u64 = p.pos
+    let first: str = sp_read_ident(mut p)?
+    sp_skip_ws(mut p)
+    if !sp_eof(p) && sp_peek(p) == '=' {
+        let _ = sp_advance(mut p)
+        sp_skip_ws(mut p)
+        let tgt_start: u64 = p.pos
+        while !sp_eof(p) && sp_peek(p) != ';' {
+            if sp_peek(p) == '"' {
+                let _ = sp_read_string(mut p)?
+            } else {
+                let _ = sp_advance(mut p)
+            }
+        }
+        let target: str = p.src[tgt_start..p.pos].trim()
+        sp_expect_byte(mut p, ';', .ExpectedSemicolon)?
+        p.usings.push(UsingDecl { alias: first, target })
+    } else {
+        while !sp_eof(p) && sp_peek(p) != ';' {
+            if sp_peek(p) == '"' {
+                let _ = sp_read_string(mut p)?
+            } else {
+                let _ = sp_advance(mut p)
+            }
+        }
+        let target: str = p.src[start..p.pos].trim()
+        sp_expect_byte(mut p, ';', .ExpectedSemicolon)?
+        p.usings.push(UsingDecl { alias: first, target })
+    }
+}
+
+priv fn sp_parse_const(mut p: SchemaParser, prefix: str) fails { CapnpError } {
+    let raw_name: str = sp_read_ident(mut p)?
+    let full_name: str = if prefix.is_empty() { raw_name } else { "$prefix.$raw_name" }
+    sp_expect_byte(mut p, ':', .ExpectedColon)?
+    let vtype: SchemaType = sp_parse_type(mut p)?
+    sp_expect_byte(mut p, '=', .ExpectedEquals)?
+    let val: SchemaValue = sp_parse_value(mut p)?
+    sp_skip_annotations(mut p)?
+    sp_expect_byte(mut p, ';', .ExpectedSemicolon)?
+    p.consts.push(ConstDecl { name: full_name, value_type: move vtype, value: move val })
+}
+
+priv fn sp_parse_enum(mut p: SchemaParser, prefix: str) fails { CapnpError } {
+    let raw_name: str = sp_read_ident(mut p)?
+    let full_name: str = if prefix.is_empty() { raw_name } else { "$prefix.$raw_name" }
+    let id: Option<u64> = sp_opt_decl_id(mut p)?
+    sp_skip_annotations(mut p)?
+    sp_expect_byte(mut p, '{', .ExpectedBraceOpen)?
+
+    let items: Vec<EnumerantDecl> = []
+    while true {
+        sp_skip_ws(mut p)
+        if sp_eof(p) { fail sp_err(p, .ExpectedBraceClose) }
+        if sp_peek(p) == '}' {
+            let _ = sp_advance(mut p)
+            break
+        }
+        let ename: str = sp_read_ident(mut p)?
+        sp_expect_byte(mut p, '@', .ExpectedOrdinal)?
+        let ord32: u32 = sp_read_u32_decimal(mut p)?
+        if ord32 > std.u16.MAX.to_u32() { fail sp_err(p, .InvalidNumber) }
+        let ord: u16 = ord32.to_u16()
+        for k in 0u64..items.len() {
+            if items[k].ordinal == ord { fail sp_err(p, .DuplicateOrdinal) }
+        }
+        sp_skip_annotations(mut p)?
+        sp_expect_byte(mut p, ';', .ExpectedSemicolon)?
+        items.push(EnumerantDecl { name: ename, ordinal: ord })
+    }
+    p.enums.push(EnumDecl { name: full_name, id, enumerants: move items })
+}
+
+priv fn sp_parse_struct_body(
+    mut p: SchemaParser,
+    struct_name: str,
+    group_name: str,
+    in_union: bool,
+    union_id: u32,
+    mut fields: Vec<RawField>,
+    mut has_union: bool,
+    mut next_union_id: u32,
+) fails { CapnpError } {
+    if p.depth >= MAX_SCHEMA_DEPTH {
+        fail sp_err(p, .UnsupportedNestingDepth)
+    }
+    p.depth += 1u32
+    while true {
+        sp_skip_ws(mut p)
+        if sp_eof(p) {
+            p.depth -= 1u32
+            fail sp_err(p, .ExpectedBraceClose)
+        }
+        if sp_peek(p) == '}' {
+            let _ = sp_advance(mut p)
+            break
+        }
+        let kw: str = sp_read_ident(mut p)?
+        if kw == "struct" {
+            sp_parse_struct(mut p, struct_name)?
+            continue
+        }
+        if kw == "enum" {
+            sp_parse_enum(mut p, struct_name)?
+            continue
+        }
+        if kw == "const" {
+            sp_parse_const(mut p, struct_name)?
+            continue
+        }
+        if kw == "using" {
+            sp_parse_using(mut p)?
+            continue
+        }
+        if kw == "union" {
+            sp_skip_ws(mut p)
+            if !sp_eof(p) && sp_peek(p) == '{' {
+                let _ = sp_advance(mut p)
+                let uid: u32 = next_union_id
+                next_union_id += 1u32
+                has_union = true
+                sp_parse_struct_body(
+                    mut p,
+                    struct_name,
+                    group_name,
+                    true,
+                    uid,
+                    mut fields,
+                    mut has_union,
+                    mut next_union_id,
+                )?
+                continue
+            }
+        }
+
+        // Field, named group, or named union
+        sp_skip_ws(mut p)
+        if !sp_eof(p) && sp_peek(p) == ':' {
+            // `name :group { ... }` or `name :union { ... }`
+            let _ = sp_advance(mut p)
+            let kind_kw: str = sp_read_ident(mut p)?
+            if kind_kw == "group" {
+                sp_skip_annotations(mut p)?
+                sp_expect_byte(mut p, '{', .ExpectedBraceOpen)?
+                let sub_grp: str = if group_name.is_empty() { kw } else { "$group_name.$kw" }
+                sp_parse_struct_body(
+                    mut p,
+                    struct_name,
+                    sub_grp,
+                    in_union,
+                    union_id,
+                    mut fields,
+                    mut has_union,
+                    mut next_union_id,
+                )?
+                continue
+            } else if kind_kw == "union" {
+                sp_skip_annotations(mut p)?
+                sp_expect_byte(mut p, '{', .ExpectedBraceOpen)?
+                let uid: u32 = next_union_id
+                next_union_id += 1u32
+                has_union = true
+                let sub_grp: str = if group_name.is_empty() { kw } else { "$group_name.$kw" }
+                sp_parse_struct_body(
+                    mut p,
+                    struct_name,
+                    sub_grp,
+                    true,
+                    uid,
+                    mut fields,
+                    mut has_union,
+                    mut next_union_id,
+                )?
+                continue
+            } else {
+                p.depth -= 1u32
+                fail sp_err(p, .UnexpectedToken)
+            }
+        }
+
+        // Regular field: `name @ordinal :Type (= default)?;`
+        sp_expect_byte(mut p, '@', .ExpectedOrdinal)?
+        let ordinal: u32 = sp_read_u32_decimal(mut p)?
+        for k in 0u64..fields.len() {
+            if fields[k].ordinal == ordinal {
+                p.depth -= 1u32
+                fail sp_err(p, .DuplicateOrdinal)
+            }
+        }
+        sp_expect_byte(mut p, ':', .ExpectedColon)?
+        let ftype: SchemaType = sp_parse_type(mut p)?
+        sp_skip_ws(mut p)
+        let def_val: Option<SchemaValue> = if !sp_eof(p) && sp_peek(p) == '=' {
+            let _ = sp_advance(mut p)
+            .Some(sp_parse_value(mut p)?)
+        } else {
+            .None
+        }
+        sp_skip_annotations(mut p)?
+        sp_expect_byte(mut p, ';', .ExpectedSemicolon)?
+        fields.push(RawField {
+            name: kw,
+            ordinal,
+            field_type: move ftype,
+            default_value: move def_val,
+            group_name: group_name.clone(),
+            in_union,
+            union_id,
+        })
+    }
+    p.depth -= 1u32
+}
+
+priv fn sp_parse_struct(mut p: SchemaParser, prefix: str) fails { CapnpError } {
+    let raw_name: str = sp_read_ident(mut p)?
+    let full_name: str = if prefix.is_empty() { raw_name } else { "$prefix.$raw_name" }
+    // Skip optional generic type parameter list `(T, U)`
+    sp_skip_ws(mut p)
+    if !sp_eof(p) && sp_peek(p) == '(' {
+        let _ = sp_skip_balanced(mut p, '(', ')')?
+    }
+    let id: Option<u64> = sp_opt_decl_id(mut p)?
+    sp_skip_annotations(mut p)?
+    sp_expect_byte(mut p, '{', .ExpectedBraceOpen)?
+
+    let fields: Vec<RawField> = []
+    let has_union: bool = false
+    let next_union_id: u32 = 1u32
+    sp_parse_struct_body(mut p, full_name, "", false, 0u32, mut fields, mut has_union, mut next_union_id)?
+    p.raw_structs.push(RawStruct { name: full_name, id, fields: move fields, has_union })
+}
+
+/// Skips an unsupported top-level block declaration (`interface`, `annotation`) cleanly.
+priv fn sp_skip_decl(mut p: SchemaParser) fails { CapnpError } {
+    while !sp_eof(p) {
+        let b: u8 = sp_peek(p)
+        if b == ';' {
+            let _ = sp_advance(mut p)
+            return ()
+        }
+        if b == '{' {
+            let _ = sp_skip_balanced(mut p, '{', '}')?
+            return ()
+        }
+        if b == '"' {
+            let _ = sp_read_string(mut p)?
+        } else if b == '(' {
+            let _ = sp_skip_balanced(mut p, '(', ')')?
+        } else if b == '#' {
+            while !sp_eof(p) && sp_peek(p) != '\n' { let _ = sp_advance(mut p) }
+        } else {
+            let _ = sp_advance(mut p)
+        }
+    }
+    fail sp_err(p, .UnexpectedEof)
+}
+
+// ---------------------------------------------------------------------------
+// Cap'n Proto Struct Layout Calculator (official slot-packing rules)
+// ---------------------------------------------------------------------------
+
+priv fn is_enum_name(enums: Vec<EnumDecl>, struct_name: str, type_name: str) -> bool {
+    let qualified: str = "$struct_name.$type_name"
+    let n: u64 = enums.len()
+    for i in 0u64..n {
+        if enums[i].name == type_name || enums[i].name == qualified {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `(FieldSlotKind, bit_width)` for a `SchemaType`.
+priv fn classify_type(enums: Vec<EnumDecl>, struct_name: str, t: SchemaType) -> (FieldSlotKind, u32) {
+    match t {
+        .Void => (.Void, 0u32),
+        .Bool => (.Data, 1u32),
+        .Int8 | .UInt8 => (.Data, 8u32),
+        .Int16 | .UInt16 => (.Data, 16u32),
+        .Int32 | .UInt32 | .Float32 => (.Data, 32u32),
+        .Int64 | .UInt64 | .Float64 => (.Data, 64u32),
+        .Text | .Data | .AnyPointer | .List { .. } => (.Pointer, 0u32),
+        .Named { name } => {
+            if is_enum_name(enums, struct_name, name) {
+                (.Data, 16u32)
+            } else {
+                (.Pointer, 0u32)
+            }
+        },
+    }
+}
+
+/// Allocates a `width`-bit aligned slot (`1, 8, 16, 32, 64`) in the first available hole in
+/// `word_masks` (creating a new 64-bit word if none fits). Returns the typed slot index.
+priv fn alloc_data_slot(mut word_masks: Vec<u64>, width: u32) -> u32 {
+    let slots_per_word: u32 = 64u32 / width
+    let mask_base: u64 = if width == 64u32 { std.u64.MAX } else { (1u64 << width.to_u64()) - 1u64 }
+    let nw: u64 = word_masks.len()
+    for w in 0u64..nw {
+        let used: u64 = word_masks[w]
+        if used == std.u64.MAX {
+            continue
+        }
+        for s in 0u32..slots_per_word {
+            let bit_shift: u64 = (s * width).to_u64()
+            let mask: u64 = mask_base << bit_shift
+            if (used & mask) == 0u64 {
+                word_masks[w] = used | mask
+                return (w.to_u32() * slots_per_word) + s
+            }
+        }
+    }
+    let new_w: u32 = nw.to_u32()
+    word_masks.push(mask_base)
+    new_w * slots_per_word
+}
+
+/// Computes the exact Cap'n Proto wire layout (`StructLayout`) for `raw`, ordering fields by
+/// ordinal and packing data slots into holes while overlapping union arms safely.
+priv fn compute_struct_layout(enums: Vec<EnumDecl>, raw: RawStruct) -> StructLayout {
+    // Build index list sorted by ordinal ascending (insertion sort; structs are small).
+    let n: u64 = raw.fields.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        order.push(i)
+    }
+    for i in 1u64..n {
+        let key: u64 = order[i]
+        let key_ord: u32 = raw.fields[key].ordinal
+        let j: u64 = i
+        while j > 0u64 && raw.fields[order[j - 1u64]].ordinal > key_ord {
+            order[j] = order[j - 1u64]
+            j -= 1u64
+        }
+        order[j] = key
+    }
+
+    let word_masks: Vec<u64> = []
+    let next_ptr: u32 = 0u32
+    let disc_offset: Option<u32> = .None
+
+    // Pre-allocate 16-bit union discriminant if the struct contains a union.
+    if raw.has_union {
+        disc_offset = .Some(alloc_data_slot(mut word_masks, 16u32))
+    }
+
+    // Track base snapshot for union arms (for structs with a top-level union).
+    let union_started: bool = false
+    let union_base_masks: Vec<u64> = []
+    let union_base_ptr: u32 = 0u32
+    let union_accum_masks: Vec<u64> = []
+    let union_accum_ptr: u32 = 0u32
+    let next_disc_val: u16 = 0u16
+
+    let layouts: Vec<FieldLayout> = Vec.with_capacity<FieldLayout>(n)
+
+    for oi in 0u64..n {
+        let fi: u64 = order[oi]
+        let rf: view RawField = raw.fields[fi]
+        let (kind, width) = classify_type(enums, raw.name, rf.field_type)
+
+        if !rf.in_union {
+            let slot: u32 = match kind {
+                .Void => 0u32,
+                .Data => alloc_data_slot(mut word_masks, width),
+                .Pointer => {
+                    let p_idx: u32 = next_ptr
+                    next_ptr += 1u32
+                    p_idx
+                },
+            }
+            layouts.push(FieldLayout {
+                name: rf.name.clone(),
+                ordinal: rf.ordinal,
+                field_type: rf.field_type.clone(),
+                slot_kind: kind,
+                slot_offset: slot,
+                bit_width: width,
+                discriminant_value: .None,
+                default_value: rf.default_value.clone(),
+                group_name: rf.group_name.clone(),
+            })
+        } else {
+            if !union_started {
+                union_started = true
+                union_base_masks = word_masks.clone()
+                union_base_ptr = next_ptr
+                union_accum_masks = word_masks.clone()
+                union_accum_ptr = next_ptr
+            }
+            let arm_masks: Vec<u64> = union_base_masks.clone()
+            let arm_ptr: u32 = union_base_ptr
+            let slot: u32 = match kind {
+                .Void => 0u32,
+                .Data => alloc_data_slot(mut arm_masks, width),
+                .Pointer => {
+                    let p_idx: u32 = arm_ptr
+                    arm_ptr += 1u32
+                    p_idx
+                },
+            }
+            // Merge this union arm's footprint into the union accumulator and struct masks.
+            while union_accum_masks.len() < arm_masks.len() {
+                union_accum_masks.push(0u64)
+            }
+            for w in 0u64..arm_masks.len() {
+                union_accum_masks[w] = union_accum_masks[w] | arm_masks[w]
+            }
+            if arm_ptr > union_accum_ptr {
+                union_accum_ptr = arm_ptr
+            }
+            while word_masks.len() < union_accum_masks.len() {
+                word_masks.push(0u64)
+            }
+            for w in 0u64..union_accum_masks.len() {
+                word_masks[w] = word_masks[w] | union_accum_masks[w]
+            }
+            if union_accum_ptr > next_ptr {
+                next_ptr = union_accum_ptr
+            }
+
+            let dval: u16 = next_disc_val
+            next_disc_val += 1u16
+            layouts.push(FieldLayout {
+                name: rf.name.clone(),
+                ordinal: rf.ordinal,
+                field_type: rf.field_type.clone(),
+                slot_kind: kind,
+                slot_offset: slot,
+                bit_width: width,
+                discriminant_value: .Some(dval),
+                default_value: rf.default_value.clone(),
+                group_name: rf.group_name.clone(),
+            })
+        }
+    }
+
+    StructLayout {
+        name: raw.name.clone(),
+        id: raw.id,
+        size: StructSize.new(word_masks.len().to_u16(), next_ptr.to_u16()),
+        discriminant_offset_u16: disc_offset,
+        fields: move layouts,
+    }
+}
+
+/// Parses a `.capnp` schema source string and computes exact wire `StructLayout`s for all
+/// declared structs (including nested structs, enums, unions, groups, consts, and usings).
+pub fn parse_schema(src: str) -> SchemaFile fails { CapnpError } {
+    let p: SchemaParser = SchemaParser.new(src)
+    while true {
+        sp_skip_ws(mut p)
+        if sp_eof(p) {
+            break
+        }
+        let b: u8 = sp_peek(p)
+        if b == '@' {
+            let _ = sp_advance(mut p)
+            let fid: u64 = sp_read_hex_u64(mut p)?
+            sp_skip_annotations(mut p)?
+            sp_expect_byte(mut p, ';', .ExpectedSemicolon)?
+            p.file_id = .Some(fid)
+            continue
+        }
+        if b == '$' {
+            sp_skip_annotations(mut p)?
+            sp_expect_byte(mut p, ';', .ExpectedSemicolon)?
+            continue
+        }
+        let kw: str = sp_read_ident(mut p)?
+        if kw == "using" {
+            sp_parse_using(mut p)?
+        } else if kw == "const" {
+            sp_parse_const(mut p, "")?
+        } else if kw == "enum" {
+            sp_parse_enum(mut p, "")?
+        } else if kw == "struct" {
+            sp_parse_struct(mut p, "")?
+        } else if kw == "interface" || kw == "annotation" {
+            sp_skip_decl(mut p)?
+        } else {
+            fail sp_err(p, .UnexpectedToken)
+        }
+    }
+
+    let structs: Vec<StructLayout> = Vec.with_capacity<StructLayout>(p.raw_structs.len())
+    for i in 0u64..p.raw_structs.len() {
+        structs.push(compute_struct_layout(p.enums, p.raw_structs[i]))
+    }
+
+    SchemaFile {
+        file_id: p.file_id,
+        usings: move p.usings,
+        consts: move p.consts,
+        enums: move p.enums,
+        structs: move structs,
+    }
+}

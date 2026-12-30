@@ -1,0 +1,1601 @@
+/// Multi-segment Cap'n Proto arena builder (`MessageBuilder`, `StructBuilder`, `ListBuilder`,
+/// `PointerBuilder`) with automatic segment growth, single-hop & double-far pointer generation,
+/// XOR default encoding, recursive object zeroing, struct upgrading, and deep subtree copying.
+namespace capnp
+
+/// Segment growth policy for `MessageBuilder`.
+@derive(Copy, Eq, Show)
+pub enum AllocationStrategy {
+    /// Doubles each new segment size (capped at 64 Mi words), matching `capnp::message::HeapAllocator`.
+    GrowHeuristically,
+    /// Allocates every new segment with the configured fixed word size (or the requested object size
+    /// if larger). Ideal for deterministic multi-segment and far-pointer testing.
+    FixedSize,
+}
+
+/// One backing segment inside a `MessageBuilder`.
+priv struct SegmentBuf {
+    data: Vec<u8>,
+    capacity_words: u32,
+    used_words: u32,
+}
+
+/// Multi-segment arena builder for constructing Cap'n Proto wire messages.
+///
+/// Builder handles (`StructBuilder`, `ListBuilder`, `PointerBuilder`) are lightweight `@derive(Copy)`
+/// descriptors passed alongside `mut msg: MessageBuilder`, eliminating borrow-checker conflicts
+/// when building deeply nested or cross-segment object graphs.
+pub struct MessageBuilder {
+    priv segments: Vec<SegmentBuf>,
+    priv next_segment_words: u32,
+    priv strategy: AllocationStrategy,
+}
+
+/// Maximum heuristic segment growth size (64 Mi words = 512 MiB).
+priv const MAX_HEURISTIC_SEG_WORDS: u32 = 64u32 * 1024u32 * 1024u32
+
+/// Default first-segment size in words (1024 words = 8 KiB), matching `capnproto-rust`.
+pub const DEFAULT_FIRST_SEGMENT_WORDS: u32 = 1024u32
+
+/// Creates a new `MessageBuilder` with default 1024-word heuristic segment growth.
+pub fn MessageBuilder.new() -> MessageBuilder {
+    MessageBuilder.with_strategy(DEFAULT_FIRST_SEGMENT_WORDS, .GrowHeuristically)
+}
+
+/// Creates a new `MessageBuilder` with fixed-size segments of `segment_words` 64-bit words.
+pub fn MessageBuilder.new_fixed(segment_words: u32) -> MessageBuilder {
+    MessageBuilder.with_strategy(segment_words, .FixedSize)
+}
+
+/// Creates a new `MessageBuilder` with `first_segment_words` (at least 1) and `strategy`.
+/// Word 0 of segment 0 is automatically reserved for the root pointer.
+pub fn MessageBuilder.with_strategy(first_segment_words: u32, strategy: AllocationStrategy) -> MessageBuilder {
+    let cap: u32 = if first_segment_words == 0u32 { 1u32 } else { first_segment_words }
+    let seg0: SegmentBuf = SegmentBuf {
+        data: Vec.filled<u8>(cap.to_u64() << 3u64, 0u8),
+        capacity_words: cap,
+        used_words: 1u32, // word 0 reserved for root pointer
+    }
+    let segs: Vec<SegmentBuf> = Vec.with_capacity<SegmentBuf>(4u64)
+    segs.push(move seg0)
+    let next_sz: u32 = match strategy {
+        .GrowHeuristically => {
+            if cap >= MAX_HEURISTIC_SEG_WORDS / 2u32 { MAX_HEURISTIC_SEG_WORDS } else { cap * 2u32 }
+        },
+        .FixedSize => cap,
+    }
+    MessageBuilder {
+        segments: move segs,
+        next_segment_words: next_sz,
+        strategy,
+    }
+}
+
+/// Number of allocated segments in this builder (`>= 1`).
+@inline(always)
+pub fn MessageBuilder.segment_count(m: MessageBuilder) -> u64 {
+    m.segments.len()
+}
+
+/// Number of allocated 64-bit words currently used in segment `seg_id`.
+@inline
+pub fn MessageBuilder.segment_words(m: MessageBuilder, seg_id: u32) -> u32 {
+    m.segments[seg_id.to_u64()].used_words
+}
+
+/// Borrowed slice of the used bytes (`used_words * 8`) in segment `seg_id`.
+@inline
+pub fn MessageBuilder.segment_bytes(m: MessageBuilder, seg_id: u32) -> [u8] {
+    let idx: u64 = seg_id.to_u64()
+    let used_bytes: u64 = m.segments[idx].used_words.to_u64() << 3u64
+    m.segments[idx].data.view_of()[0u64..used_bytes]
+}
+
+/// Total payload words allocated across all segments (excluding stream framing header).
+pub fn MessageBuilder.total_words(m: MessageBuilder) -> u64 {
+    let sum: u64 = 0u64
+    let n: u64 = m.segments.len()
+    for i in 0u64..n {
+        sum += m.segments[i].used_words.to_u64()
+    }
+    sum
+}
+
+/// Serializes this builder into standard-framed Cap'n Proto wire bytes.
+@inline
+pub fn MessageBuilder.to_bytes(m: MessageBuilder) -> Vec<u8> {
+    write_message_to_bytes(m)
+}
+
+/// Returns a `PointerBuilder` handle to the message's root pointer (segment 0, word 0).
+@inline(always)
+pub fn MessageBuilder.root_pointer(m: MessageBuilder) -> PointerBuilder {
+    let _ = m
+    PointerBuilder { segment_id: 0u32, ptr_word: 0u32 }
+}
+
+/// Initializes the root pointer as a new struct of `size`.
+@inline
+pub fn MessageBuilder.init_root_struct(mut m: MessageBuilder, size: StructSize) -> StructBuilder fails { CapnpError } {
+    m.root_pointer().init_struct(mut m, size)?
+}
+
+/// Gets or upgrades the root pointer as a writable struct of at least `size`.
+@inline
+pub fn MessageBuilder.get_or_init_root_struct(mut m: MessageBuilder, size: StructSize) -> StructBuilder fails { CapnpError } {
+    m.root_pointer().get_or_init_struct(mut m, size)?
+}
+
+/// Initializes the root pointer as a non-composite list of `count` elements of `elem_size`.
+@inline
+pub fn MessageBuilder.init_root_list(
+    mut m: MessageBuilder,
+    elem_size: ElementSize,
+    count: u32,
+) -> ListBuilder fails { CapnpError } {
+    m.root_pointer().init_list(mut m, elem_size, count)?
+}
+
+/// Initializes the root pointer as an `InlineComposite` struct list of `count` structs of `size`.
+@inline
+pub fn MessageBuilder.init_root_struct_list(
+    mut m: MessageBuilder,
+    count: u32,
+    size: StructSize,
+) -> ListBuilder fails { CapnpError } {
+    m.root_pointer().init_struct_list(mut m, count, size)?
+}
+
+/// Sets the root pointer to a NUL-terminated UTF-8 `Text` value.
+@inline
+pub fn MessageBuilder.set_root_text(mut m: MessageBuilder, text: str) fails { CapnpError } {
+    m.root_pointer().set_text(mut m, text)?
+}
+
+/// Sets the root pointer to a raw `Data` byte slice.
+@inline
+pub fn MessageBuilder.set_root_data(mut m: MessageBuilder, data: [u8]) fails { CapnpError } {
+    m.root_pointer().set_data(mut m, data)?
+}
+
+/// Sets the root pointer to a capability interface index.
+@inline
+pub fn MessageBuilder.set_root_capability(mut m: MessageBuilder, cap_index: u32) {
+    m.root_pointer().set_capability(mut m, cap_index)
+}
+
+/// Deep-copies any subtree reachable from `src` into the root pointer of `m`.
+@inline
+pub fn MessageBuilder.set_root_from_pointer(
+    mut m: MessageBuilder,
+    src: PointerReader,
+    mut lim: ReadLimiter,
+) fails { CapnpError } {
+    m.root_pointer().copy_from(mut m, src, mut lim)?
+}
+
+// ---------------------------------------------------------------------------
+// Internal arena helpers
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn builder_load_ptr(m: MessageBuilder, seg_id: u32, word_idx: u64) -> WirePointer {
+    let bytes: [u8] = m.segments[seg_id.to_u64()].data.view_of()
+    WirePointer.load(bytes, word_idx << 3u64)
+}
+
+@inline
+priv fn builder_store_ptr(mut m: MessageBuilder, seg_id: u32, word_idx: u64, p: WirePointer) {
+    let idx: u64 = seg_id.to_u64()
+    let byte_off: u64 = word_idx << 3u64
+    m.segments[idx].data.put_u32_le(byte_off, p.lo)
+    m.segments[idx].data.put_u32_le(byte_off + 4u64, p.hi)
+}
+
+priv fn builder_zero_words(mut m: MessageBuilder, seg_id: u32, start_word: u64, count: u64) {
+    let idx: u64 = seg_id.to_u64()
+    for i in 0u64..count {
+        m.segments[idx].data.put_u64_le((start_word + i) << 3u64, 0u64)
+    }
+}
+
+/// Tries to allocate `amount` words inside `seg_id`, returning the starting word index if it fits.
+@inline
+priv fn builder_alloc_in_seg(mut m: MessageBuilder, seg_id: u32, amount: u32) -> Option<u32> {
+    let idx: u64 = seg_id.to_u64()
+    let cap: u32 = m.segments[idx].capacity_words
+    let used: u32 = m.segments[idx].used_words
+    if amount > cap - used {
+        .None
+    } else {
+        m.segments[idx].used_words = used + amount
+        .Some(used)
+    }
+}
+
+/// Allocates `amount` words in any existing segment with room, or creates a new segment.
+priv fn builder_alloc_anywhere(mut m: MessageBuilder, amount: u32) -> (u32, u32) fails { CapnpError } {
+    if amount > MAX_FAR_OFFSET_WORDS {
+        fail .StructSizeTooLarge
+    }
+    let seg_count: u64 = m.segments.len()
+    for i in 0u64..seg_count {
+        if builder_alloc_in_seg(mut m, i.to_u32(), amount) is .Some(w) {
+            return (i.to_u32(), w)
+        }
+    }
+    if seg_count + 1u64 >= MAX_SEGMENTS_COUNT {
+        fail .InvalidNumberOfSegments { count: seg_count + 1u64 }
+    }
+    let cap: u32 = if amount > m.next_segment_words { amount } else { m.next_segment_words }
+    if cap == 0u32 {
+        cap = 1u32
+    }
+    let seg: SegmentBuf = SegmentBuf {
+        data: Vec.filled<u8>(cap.to_u64() << 3u64, 0u8),
+        capacity_words: cap,
+        used_words: amount,
+    }
+    m.segments.push(move seg)
+    match m.strategy {
+        .GrowHeuristically => {
+            if m.next_segment_words >= MAX_HEURISTIC_SEG_WORDS / 2u32 {
+                m.next_segment_words = MAX_HEURISTIC_SEG_WORDS
+            } else {
+                m.next_segment_words = m.next_segment_words * 2u32
+            }
+        },
+        .FixedSize => {},
+    }
+    (seg_count.to_u32(), 0u32)
+}
+
+/// Recursively zeros the target object of `(seg_id, ptr_word)` (used before overwriting a pointer).
+priv fn builder_zero_object(mut m: MessageBuilder, seg_id: u32, ptr_word: u64) {
+    let raw: WirePointer = builder_load_ptr(m, seg_id, ptr_word)
+    if raw.is_null() {
+        return ()
+    }
+    match raw.kind() {
+        .Struct | .List => {
+            let target_w: i64 = ptr_word.to_i64() + raw.offset_in_words()
+            if target_w >= 0i64 {
+                builder_zero_object_body(mut m, seg_id, raw, target_w.to_u64())
+            }
+        },
+        .Capability => {},
+        .Far => {
+            let far_seg: u32 = raw.far_segment_id()
+            let pad_w: u64 = raw.far_offset_words().to_u64()
+            if raw.far_is_double() {
+                let pad0: WirePointer = builder_load_ptr(m, far_seg, pad_w)
+                let tag: WirePointer = builder_load_ptr(m, far_seg, pad_w + 1u64)
+                builder_zero_object_body(mut m, pad0.far_segment_id(), tag, pad0.far_offset_words().to_u64())
+                builder_zero_words(mut m, far_seg, pad_w, 2u64)
+            } else {
+                builder_zero_object(mut m, far_seg, pad_w)
+                builder_zero_words(mut m, far_seg, pad_w, 1u64)
+            }
+        },
+    }
+}
+
+priv fn builder_zero_object_body(mut m: MessageBuilder, seg_id: u32, tag: WirePointer, obj_word: u64) {
+    match tag.kind() {
+        .Struct => {
+            let data_w: u64 = tag.struct_data_words().to_u64()
+            let ptr_c: u64 = tag.struct_pointer_count().to_u64()
+            for i in 0u64..ptr_c {
+                builder_zero_object(mut m, seg_id, obj_word + data_w + i)
+            }
+            builder_zero_words(mut m, seg_id, obj_word, data_w + ptr_c)
+        },
+        .List => {
+            let es: ElementSize = tag.list_element_size()
+            match es {
+                .Empty => {},
+                .Bit | .Byte | .TwoBytes | .FourBytes | .EightBytesNonPointer => {
+                    let words: u64 = round_bits_up_to_words(
+                        tag.list_element_count().to_u64() * es.data_bits().to_u64()
+                    )
+                    builder_zero_words(mut m, seg_id, obj_word, words)
+                },
+                .EightBytesPointer => {
+                    let count: u64 = tag.list_element_count().to_u64()
+                    for i in 0u64..count {
+                        builder_zero_object(mut m, seg_id, obj_word + i)
+                    }
+                    builder_zero_words(mut m, seg_id, obj_word, count)
+                },
+                .InlineComposite => {
+                    let elem_tag: WirePointer = builder_load_ptr(m, seg_id, obj_word)
+                    let count: u64 = elem_tag.inline_composite_tag_element_count().to_u64()
+                    let data_w: u64 = elem_tag.struct_data_words().to_u64()
+                    let ptr_c: u64 = elem_tag.struct_pointer_count().to_u64()
+                    let stride: u64 = data_w + ptr_c
+                    if ptr_c > 0u64 {
+                        for e in 0u64..count {
+                            let base: u64 = obj_word + 1u64 + e * stride + data_w
+                            for p in 0u64..ptr_c {
+                                builder_zero_object(mut m, seg_id, base + p)
+                            }
+                        }
+                    }
+                    builder_zero_words(mut m, seg_id, obj_word, 1u64 + count * stride)
+                },
+            }
+        },
+        .Far | .Capability => {},
+    }
+}
+
+/// Zeros only the pointer word (and its far landing pad, if any) without zeroing the target body.
+priv fn builder_zero_pointer_and_fars(mut m: MessageBuilder, seg_id: u32, ptr_word: u64) {
+    let raw: WirePointer = builder_load_ptr(m, seg_id, ptr_word)
+    if raw.kind() == .Far {
+        let far_seg: u32 = raw.far_segment_id()
+        let pad_w: u64 = raw.far_offset_words().to_u64()
+        let pad_words: u64 = if raw.far_is_double() { 2u64 } else { 1u64 }
+        builder_zero_words(mut m, far_seg, pad_w, pad_words)
+    }
+    builder_store_ptr(mut m, seg_id, ptr_word, WirePointer.null())
+}
+
+/// Follows any far/double-far pointer in a trusted builder arena, returning
+/// `(obj_seg, obj_word, tag_seg, tag_word, tag_ptr)`.
+priv fn builder_follow_fars(
+    m: MessageBuilder,
+    seg_id: u32,
+    ptr_word: u64,
+) -> (u32, u64, u32, u64, WirePointer) fails { CapnpError } {
+    let raw: WirePointer = builder_load_ptr(m, seg_id, ptr_word)
+    if raw.kind() == .Far {
+        let far_seg: u32 = raw.far_segment_id()
+        let pad_w: u64 = raw.far_offset_words().to_u64()
+        if !raw.far_is_double() {
+            let pad0: WirePointer = builder_load_ptr(m, far_seg, pad_w)
+            let obj_w: i64 = pad_w.to_i64() + pad0.offset_in_words()
+            if obj_w < 0i64 { fail .OutOfBoundsPointer }
+            (far_seg, obj_w.to_u64(), far_seg, pad_w, pad0)
+        } else {
+            let pad0: WirePointer = builder_load_ptr(m, far_seg, pad_w)
+            let tag: WirePointer = builder_load_ptr(m, far_seg, pad_w + 1u64)
+            (pad0.far_segment_id(), pad0.far_offset_words().to_u64(), far_seg, pad_w + 1u64, tag)
+        }
+    } else {
+        let obj_w: i64 = ptr_word.to_i64() + raw.offset_in_words()
+        if obj_w < 0i64 { fail .OutOfBoundsPointer }
+        (seg_id, obj_w.to_u64(), seg_id, ptr_word, raw)
+    }
+}
+
+/// Transfers ownership of pointer `(src_seg, src_word)` into `(dst_seg, dst_word)` without moving
+/// the underlying target object. Automatically creates a single-hop or **double-far** pointer
+/// when moving across segments and the source segment has no space for a landing pad.
+priv fn builder_transfer_pointer(
+    mut m: MessageBuilder,
+    dst_seg: u32,
+    dst_word: u64,
+    src_seg: u32,
+    src_word: u64,
+) fails { CapnpError } {
+    let src: WirePointer = builder_load_ptr(m, src_seg, src_word)
+    if src.is_null() {
+        builder_store_ptr(mut m, dst_seg, dst_word, WirePointer.null())
+        return ()
+    }
+    if !src.is_positional() {
+        // Far or Capability pointers are position-independent.
+        builder_store_ptr(mut m, dst_seg, dst_word, src)
+        return ()
+    }
+    let src_target_i64: i64 = src_word.to_i64() + src.offset_in_words()
+    if src_target_i64 < 0i64 {
+        fail .OutOfBoundsPointer
+    }
+    let src_target: u64 = src_target_i64.to_u64()
+
+    if dst_seg == src_seg {
+        if src.kind() == .Struct && src.struct_word_size() == 0u32 {
+            builder_store_ptr(mut m, dst_seg, dst_word, WirePointer.encode_empty_struct())
+        } else {
+            let off: i64 = src_target.to_i64() - dst_word.to_i64() - 1i64
+            if off < MIN_POINTER_OFFSET.to_i64() || off > MAX_POINTER_OFFSET.to_i64() {
+                fail .OutOfBoundsPointer
+            }
+            let lo: u32 = ((off.to_i32().to_u32() & 0x3fff_ffffu32) << 2u32) | src.kind().to_bits()
+            builder_store_ptr(mut m, dst_seg, dst_word, WirePointer { lo, hi: src.hi })
+        }
+        return ()
+    }
+
+    // Cross-segment transfer: prefer a 1-word landing pad in `src_seg`.
+    match builder_alloc_in_seg(mut m, src_seg, 1u32) {
+        .Some(pad_word) => {
+            if src.kind() == .Struct && src.struct_word_size() == 0u32 {
+                builder_store_ptr(mut m, src_seg, pad_word.to_u64(), WirePointer.encode_empty_struct())
+            } else {
+                let off: i64 = src_target.to_i64() - pad_word.to_i64() - 1i64
+                if off < MIN_POINTER_OFFSET.to_i64() || off > MAX_POINTER_OFFSET.to_i64() {
+                    fail .OutOfBoundsPointer
+                }
+                let lo: u32 = ((off.to_i32().to_u32() & 0x3fff_ffffu32) << 2u32) | src.kind().to_bits()
+                builder_store_ptr(mut m, src_seg, pad_word.to_u64(), WirePointer { lo, hi: src.hi })
+            }
+            let far: WirePointer = WirePointer.encode_far(false, pad_word, src_seg)?
+            builder_store_ptr(mut m, dst_seg, dst_word, far)
+        },
+        .None => {
+            // `src_seg` is full — allocate a 2-word double-far landing pad in any segment.
+            let (far_seg, pad_word) = builder_alloc_anywhere(mut m, 2u32)?
+            let inner_far: WirePointer = WirePointer.encode_far(false, src_target.to_u32(), src_seg)?
+            let tag_lo: u32 = src.kind().to_bits() // offset = 0
+            builder_store_ptr(mut m, far_seg, pad_word.to_u64(), inner_far)
+            builder_store_ptr(mut m, far_seg, pad_word.to_u64() + 1u64, WirePointer { lo: tag_lo, hi: src.hi })
+            let outer_far: WirePointer = WirePointer.encode_far(true, pad_word, far_seg)?
+            builder_store_ptr(mut m, dst_seg, dst_word, outer_far)
+        },
+    }
+}
+
+/// Allocates `amount` words for a pointer at `(ptr_seg, ptr_word)`, automatically creating a new
+/// segment and single-hop `Far` landing pad when `ptr_seg` is full.
+/// Returns `(obj_seg, obj_word, tag_seg, tag_word, offset_from_next)` where `tag` is either the
+/// original pointer (same segment) or the landing pad word (far segment).
+priv fn builder_allocate_for_pointer(
+    mut m: MessageBuilder,
+    ptr_seg: u32,
+    ptr_word: u32,
+    amount: u32,
+    kind: PointerKind,
+) -> (u32, u32, u32, u32, i32) fails { CapnpError } {
+    if !builder_load_ptr(m, ptr_seg, ptr_word.to_u64()).is_null() {
+        builder_zero_object(mut m, ptr_seg, ptr_word.to_u64())
+    }
+    if amount == 0u32 && kind == .Struct {
+        builder_store_ptr(mut m, ptr_seg, ptr_word.to_u64(), WirePointer.encode_empty_struct())
+        return (ptr_seg, ptr_word, ptr_seg, ptr_word, -1i32)
+    }
+
+    match builder_alloc_in_seg(mut m, ptr_seg, amount) {
+        .Some(obj_word) => {
+            let off: i64 = obj_word.to_i64() - ptr_word.to_i64() - 1i64
+            if off < MIN_POINTER_OFFSET.to_i64() || off > MAX_POINTER_OFFSET.to_i64() {
+                fail .OutOfBoundsPointer
+            }
+            (ptr_seg, obj_word, ptr_seg, ptr_word, off.to_i32())
+        },
+        .None => {
+            if amount > MAX_FAR_OFFSET_WORDS - 1u32 {
+                fail .StructSizeTooLarge
+            }
+            let (far_seg, pad_word) = builder_alloc_anywhere(mut m, amount + 1u32)?
+            let far_ptr: WirePointer = WirePointer.encode_far(false, pad_word, far_seg)?
+            builder_store_ptr(mut m, ptr_seg, ptr_word.to_u64(), far_ptr)
+            (far_seg, pad_word + 1u32, far_seg, pad_word, 0i32)
+        },
+    }
+}
+
+/// Copies `count` raw bytes from `(src_seg, src_byte)` to `(dst_seg, dst_byte)` inside `m`.
+priv fn builder_copy_bytes_internal(
+    mut m: MessageBuilder,
+    src_seg: u32,
+    src_byte: u64,
+    dst_seg: u32,
+    dst_byte: u64,
+    count: u64,
+) {
+    let s_idx: u64 = src_seg.to_u64()
+    let d_idx: u64 = dst_seg.to_u64()
+    for i in 0u64..count {
+        let b: u8 = m.segments[s_idx].data[src_byte + i]
+        m.segments[d_idx].data[dst_byte + i] = b
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PointerBuilder
+// ---------------------------------------------------------------------------
+
+/// Lightweight `@derive(Copy)` handle to a single writable pointer slot in a `MessageBuilder`.
+@derive(Copy, Eq, Show)
+pub struct PointerBuilder {
+    priv segment_id: u32,
+    priv ptr_word: u32,
+}
+
+/// True iff this pointer slot currently holds the null wire pointer.
+@inline
+pub fn PointerBuilder.is_null(p: PointerBuilder, m: MessageBuilder) -> bool {
+    builder_load_ptr(m, p.segment_id, p.ptr_word.to_u64()).is_null()
+}
+
+/// Returns the raw 64-bit `WirePointer` currently stored in this slot.
+@inline
+pub fn PointerBuilder.raw(p: PointerBuilder, m: MessageBuilder) -> WirePointer {
+    builder_load_ptr(m, p.segment_id, p.ptr_word.to_u64())
+}
+
+/// Clears this pointer and recursively zeros any object it pointed to.
+pub fn PointerBuilder.clear(p: PointerBuilder, mut m: MessageBuilder) {
+    builder_zero_object(mut m, p.segment_id, p.ptr_word.to_u64())
+    builder_store_ptr(mut m, p.segment_id, p.ptr_word.to_u64(), WirePointer.null())
+}
+
+/// Initializes this pointer slot to a newly allocated struct of `size`.
+pub fn PointerBuilder.init_struct(
+    p: PointerBuilder,
+    mut m: MessageBuilder,
+    size: StructSize,
+) -> StructBuilder fails { CapnpError } {
+    let total: u32 = size.total_words()
+    let (obj_seg, obj_word, tag_seg, tag_word, off) =
+        builder_allocate_for_pointer(mut m, p.segment_id, p.ptr_word, total, .Struct)?
+    if total > 0u32 {
+        let wp: WirePointer = WirePointer.encode_struct(off, size)?
+        builder_store_ptr(mut m, tag_seg, tag_word.to_u64(), wp)
+    }
+    StructBuilder {
+        segment_id: obj_seg,
+        data_word: obj_word,
+        data_words: size.data_words,
+        pointer_count: size.pointer_count,
+    }
+}
+
+/// Returns a writable `StructBuilder` for this pointer slot, initializing a new struct if null,
+/// or transparently upgrading (re-allocating + transferring existing child pointers, creating
+/// far/double-far pointers as needed) if the existing struct is smaller than `size`.
+pub fn PointerBuilder.get_or_init_struct(
+    p: PointerBuilder,
+    mut m: MessageBuilder,
+    size: StructSize,
+) -> StructBuilder fails { CapnpError } {
+    if p.is_null(m) {
+        return p.init_struct(mut m, size)?
+    }
+    let (old_seg, old_word, _, _, old_tag) = builder_follow_fars(m, p.segment_id, p.ptr_word.to_u64())?
+    if old_tag.kind() != .Struct {
+        fail .UnexpectedPointerKind { expected: .Struct, actual: old_tag.kind() }
+    }
+    let old_dw: u16 = old_tag.struct_data_words()
+    let old_pc: u16 = old_tag.struct_pointer_count()
+    if old_dw >= size.data_words && old_pc >= size.pointer_count {
+        return StructBuilder {
+            segment_id: old_seg,
+            data_word: old_word.to_u32(),
+            data_words: old_dw,
+            pointer_count: old_pc,
+        }
+    }
+
+    // Upgrade: copy data section and transfer pointers to a newly allocated larger struct.
+    let new_dw: u16 = if old_dw > size.data_words { old_dw } else { size.data_words }
+    let new_pc: u16 = if old_pc > size.pointer_count { old_pc } else { size.pointer_count }
+    let new_size: StructSize = StructSize.new(new_dw, new_pc)
+    let total: u32 = new_size.total_words()
+
+    builder_zero_pointer_and_fars(mut m, p.segment_id, p.ptr_word.to_u64())
+    let (new_seg, new_word, tag_seg, tag_word, off) =
+        builder_allocate_for_pointer(mut m, p.segment_id, p.ptr_word, total, .Struct)?
+    let wp: WirePointer = WirePointer.encode_struct(off, new_size)?
+    builder_store_ptr(mut m, tag_seg, tag_word.to_u64(), wp)
+
+    // Copy old data bytes
+    if old_dw > 0u16 {
+        builder_copy_bytes_internal(
+            mut m,
+            old_seg,
+            old_word << 3u64,
+            new_seg,
+            new_word.to_u64() << 3u64,
+            old_dw.to_u64() << 3u64,
+        )
+    }
+    // Transfer old pointer slots
+    let old_ptr_base: u64 = old_word + old_dw.to_u64()
+    let new_ptr_base: u64 = new_word.to_u64() + new_dw.to_u64()
+    for i in 0u64..old_pc.to_u64() {
+        builder_transfer_pointer(mut m, new_seg, new_ptr_base + i, old_seg, old_ptr_base + i)?
+    }
+    // Zero old struct memory
+    builder_zero_words(mut m, old_seg, old_word, old_dw.to_u64() + old_pc.to_u64())
+
+    StructBuilder {
+        segment_id: new_seg,
+        data_word: new_word,
+        data_words: new_dw,
+        pointer_count: new_pc,
+    }
+}
+
+/// Initializes this pointer slot to a non-composite list of `count` elements of `elem_size`.
+pub fn PointerBuilder.init_list(
+    p: PointerBuilder,
+    mut m: MessageBuilder,
+    elem_size: ElementSize,
+    count: u32,
+) -> ListBuilder fails { CapnpError } {
+    if elem_size == .InlineComposite {
+        fail .IncompatibleElementSize { expected: .Byte, actual: .InlineComposite }
+    }
+    if count > MAX_LIST_ELEMENTS {
+        fail .ListTooLarge { count: count.to_u64() }
+    }
+    let step: u32 = elem_size.step_bits()
+    let word_count_u64: u64 = round_bits_up_to_words(count.to_u64() * step.to_u64())
+    if word_count_u64 > MAX_FAR_OFFSET_WORDS.to_u64() {
+        fail .ListTooLarge { count: count.to_u64() }
+    }
+    let word_count: u32 = word_count_u64.to_u32()
+    let (obj_seg, obj_word, tag_seg, tag_word, off) =
+        builder_allocate_for_pointer(mut m, p.segment_id, p.ptr_word, word_count, .List)?
+    let wp: WirePointer = WirePointer.encode_list(off, elem_size, count)?
+    builder_store_ptr(mut m, tag_seg, tag_word.to_u64(), wp)
+
+    ListBuilder {
+        segment_id: obj_seg,
+        data_word: obj_word,
+        element_count: count,
+        element_size: elem_size,
+        step_bits: step,
+        struct_data_words: 0u16,
+        struct_pointer_count: elem_size.pointer_count(),
+    }
+}
+
+/// Initializes this pointer slot to an `InlineComposite` struct list (`count` elements of `size`)
+/// prefixed by its 1-word Cap'n Proto tag word.
+pub fn PointerBuilder.init_struct_list(
+    p: PointerBuilder,
+    mut m: MessageBuilder,
+    count: u32,
+    size: StructSize,
+) -> ListBuilder fails { CapnpError } {
+    let stride_words: u64 = size.total_words().to_u64()
+    let body_words_u64: u64 = count.to_u64() * stride_words
+    if body_words_u64 > MAX_INLINE_COMPOSITE_WORDS.to_u64() {
+        fail .ListTooLarge { count: body_words_u64 }
+    }
+    let body_words: u32 = body_words_u64.to_u32()
+    let (obj_seg, obj_word, tag_seg, tag_word, off) =
+        builder_allocate_for_pointer(mut m, p.segment_id, p.ptr_word, body_words + 1u32, .List)?
+    let list_wp: WirePointer = WirePointer.encode_list(off, .InlineComposite, body_words)?
+    builder_store_ptr(mut m, tag_seg, tag_word.to_u64(), list_wp)
+
+    let elem_tag: WirePointer = WirePointer.encode_inline_composite_tag(count, size)?
+    builder_store_ptr(mut m, obj_seg, obj_word.to_u64(), elem_tag)
+
+    ListBuilder {
+        segment_id: obj_seg,
+        data_word: obj_word + 1u32,
+        element_count: count,
+        element_size: .InlineComposite,
+        step_bits: size.total_words() * 64u32,
+        struct_data_words: size.data_words,
+        struct_pointer_count: size.pointer_count,
+    }
+}
+
+/// Writes a NUL-terminated UTF-8 `Text` value into this pointer slot (`Byte` list of `len + 1`).
+pub fn PointerBuilder.set_text(p: PointerBuilder, mut m: MessageBuilder, text: str) fails { CapnpError } {
+    let n: u64 = text.len()
+    if n >= MAX_LIST_ELEMENTS.to_u64() {
+        fail .ListTooLarge { count: n + 1u64 }
+    }
+    let total_bytes: u32 = (n + 1u64).to_u32()
+    let words: u32 = round_bytes_up_to_words(total_bytes.to_u64()).to_u32()
+    let (obj_seg, obj_word, tag_seg, tag_word, off) =
+        builder_allocate_for_pointer(mut m, p.segment_id, p.ptr_word, words, .List)?
+    let wp: WirePointer = WirePointer.encode_list(off, .Byte, total_bytes)?
+    builder_store_ptr(mut m, tag_seg, tag_word.to_u64(), wp)
+
+    let seg_idx: u64 = obj_seg.to_u64()
+    let dst_base: u64 = obj_word.to_u64() << 3u64
+    for i in 0u64..n {
+        m.segments[seg_idx].data[dst_base + i] = text.byte(i)
+    }
+    m.segments[seg_idx].data[dst_base + n] = 0u8
+}
+
+/// Writes a raw `Data` byte slice into this pointer slot (`Byte` list of `data.len()`).
+pub fn PointerBuilder.set_data(p: PointerBuilder, mut m: MessageBuilder, data: [u8]) fails { CapnpError } {
+    let n: u64 = data.len()
+    if n > MAX_LIST_ELEMENTS.to_u64() {
+        fail .ListTooLarge { count: n }
+    }
+    let words: u32 = round_bytes_up_to_words(n).to_u32()
+    let (obj_seg, obj_word, tag_seg, tag_word, off) =
+        builder_allocate_for_pointer(mut m, p.segment_id, p.ptr_word, words, .List)?
+    let wp: WirePointer = WirePointer.encode_list(off, .Byte, n.to_u32())?
+    builder_store_ptr(mut m, tag_seg, tag_word.to_u64(), wp)
+
+    let seg_idx: u64 = obj_seg.to_u64()
+    let dst_base: u64 = obj_word.to_u64() << 3u64
+    for i in 0u64..n {
+        m.segments[seg_idx].data[dst_base + i] = data[i]
+    }
+}
+
+/// Sets this pointer slot to a `Capability` pointer with index `cap_index`.
+pub fn PointerBuilder.set_capability(p: PointerBuilder, mut m: MessageBuilder, cap_index: u32) {
+    if !p.is_null(m) {
+        builder_zero_object(mut m, p.segment_id, p.ptr_word.to_u64())
+    }
+    builder_store_ptr(mut m, p.segment_id, p.ptr_word.to_u64(), WirePointer.encode_capability(cap_index))
+}
+
+/// Deep-copies any subtree reachable from `src` into this pointer slot.
+pub fn PointerBuilder.copy_from(
+    p: PointerBuilder,
+    mut m: MessageBuilder,
+    src: PointerReader,
+    mut lim: ReadLimiter,
+) fails { CapnpError } {
+    builder_deep_copy_pointer(mut m, p.segment_id, p.ptr_word, src, mut lim, false)?
+}
+
+/// Deep-copies a `StructReader` into this pointer slot.
+pub fn PointerBuilder.set_struct(
+    p: PointerBuilder,
+    mut m: MessageBuilder,
+    src: StructReader,
+    mut lim: ReadLimiter,
+) fails { CapnpError } {
+    builder_set_struct_from_reader(mut m, p.segment_id, p.ptr_word, src, mut lim, false)?
+}
+
+/// Deep-copies a `ListReader` into this pointer slot.
+pub fn PointerBuilder.set_list(
+    p: PointerBuilder,
+    mut m: MessageBuilder,
+    src: ListReader,
+    mut lim: ReadLimiter,
+) fails { CapnpError } {
+    builder_set_list_from_reader(mut m, p.segment_id, p.ptr_word, src, mut lim, false)?
+}
+
+// ---------------------------------------------------------------------------
+// Deep copy / canonicalization engine (shared by copy_pointer & canonicalize)
+// ---------------------------------------------------------------------------
+
+priv fn builder_set_struct_from_reader(
+    mut m: MessageBuilder,
+    dst_seg: u32,
+    dst_word: u32,
+    src: StructReader,
+    mut lim: ReadLimiter,
+    canonicalize: bool,
+) fails { CapnpError } {
+    let data_bytes: u64 = round_bits_up_to_bytes(src.data_bits.to_u64())
+    let ptr_count: u16 = src.pointer_count
+
+    if canonicalize {
+        if src.data_bits == 1u32 {
+            if !src.get_bool(0u64, false) {
+                data_bytes = 0u64
+            }
+        } else {
+            // Trim trailing zero words (or partial trailing sub-word if read from primitive list).
+            while data_bytes > 0u64 {
+                let rem: u64 = data_bytes & 7u64
+                let window: u64 = if rem == 0u64 { 8u64 } else { rem }
+                let start: u64 = data_bytes - window
+                let all_zero: bool = for k in 0u64..window {
+                    if src.segs.bytes[src.data_byte_offset + start + k] != 0u8 {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if all_zero {
+                    data_bytes -= window
+                } else {
+                    break
+                }
+            }
+        }
+        while ptr_count > 0u16 && src.get_pointer((ptr_count - 1u16).to_u64()).is_null() {
+            ptr_count -= 1u16
+        }
+    }
+
+    let data_words: u16 = round_bytes_up_to_words(data_bytes).to_u16()
+    let sz: StructSize = StructSize.new(data_words, ptr_count)
+    let total: u32 = sz.total_words()
+
+    let (obj_seg, obj_word, tag_seg, tag_word, off) =
+        builder_allocate_for_pointer(mut m, dst_seg, dst_word, total, .Struct)?
+    if total > 0u32 {
+        let wp: WirePointer = WirePointer.encode_struct(off, sz)?
+        builder_store_ptr(mut m, tag_seg, tag_word.to_u64(), wp)
+    }
+
+    let dst_base: u64 = obj_word.to_u64() << 3u64
+    let seg_idx: u64 = obj_seg.to_u64()
+    if src.data_bits == 1u32 {
+        if data_bytes > 0u64 {
+            m.segments[seg_idx].data[dst_base] = if src.get_bool(0u64, false) { 1u8 } else { 0u8 }
+        }
+    } else if data_bytes > 0u64 {
+        for i in 0u64..data_bytes {
+            m.segments[seg_idx].data[dst_base + i] = src.segs.bytes[src.data_byte_offset + i]
+        }
+    }
+
+    let ptr_base_word: u32 = obj_word + data_words.to_u32()
+    for i in 0u64..ptr_count.to_u64() {
+        builder_deep_copy_pointer(
+            mut m,
+            obj_seg,
+            ptr_base_word + i.to_u32(),
+            src.get_pointer(i),
+            mut lim,
+            canonicalize,
+        )?
+    }
+}
+
+priv fn builder_set_list_from_reader(
+    mut m: MessageBuilder,
+    dst_seg: u32,
+    dst_word: u32,
+    src: ListReader,
+    mut lim: ReadLimiter,
+    canonicalize: bool,
+) fails { CapnpError } {
+    if src.element_size != .InlineComposite {
+        let total_bits: u64 = src.element_count.to_u64() * src.step_bits.to_u64()
+        let total_words: u32 = round_bits_up_to_words(total_bits).to_u32()
+        let (obj_seg, obj_word, tag_seg, tag_word, off) =
+            builder_allocate_for_pointer(mut m, dst_seg, dst_word, total_words, .List)?
+
+        if src.element_size == .EightBytesPointer {
+            let wp: WirePointer = WirePointer.encode_list(off, .EightBytesPointer, src.element_count)?
+            builder_store_ptr(mut m, tag_seg, tag_word.to_u64(), wp)
+            for i in 0u32..src.element_count {
+                let cp: PointerReader = src.get_pointer(i)?
+                builder_deep_copy_pointer(mut m, obj_seg, obj_word + i, cp, mut lim, canonicalize)?
+            }
+        } else {
+            let wp: WirePointer = WirePointer.encode_list(off, src.element_size, src.element_count)?
+            builder_store_ptr(mut m, tag_seg, tag_word.to_u64(), wp)
+
+            let whole_bytes: u64 = total_bits >> 3u64
+            let seg_idx: u64 = obj_seg.to_u64()
+            let dst_base: u64 = obj_word.to_u64() << 3u64
+            for i in 0u64..whole_bytes {
+                m.segments[seg_idx].data[dst_base + i] = src.segs.bytes[src.data_byte_offset + i]
+            }
+            let leftover_bits: u64 = total_bits & 7u64
+            if leftover_bits > 0u64 {
+                let mask: u8 = ((1u64 << leftover_bits) - 1u64).to_u8()
+                m.segments[seg_idx].data[dst_base + whole_bytes] =
+                    src.segs.bytes[src.data_byte_offset + whole_bytes] & mask
+            }
+        }
+        return ()
+    }
+
+    // InlineComposite struct list
+    let decl_dw: u16 = (src.struct_data_bits / 64u32).to_u16()
+    let decl_pc: u16 = src.struct_pointer_count
+    let data_w: u16 = decl_dw
+    let ptr_c: u16 = decl_pc
+
+    if canonicalize {
+        let max_dw: u16 = 0u16
+        let max_pc: u16 = 0u16
+        for e in 0u32..src.element_count {
+            let se: StructReader = src.get_struct(e)?
+            let local_dw: u16 = decl_dw
+            while local_dw > 0u16 {
+                let word_byte: u64 = se.data_byte_offset + ((local_dw - 1u16).to_u64() << 3u64)
+                if std.bytes.load_u64_le(se.segs.bytes, word_byte) != 0u64 {
+                    break
+                }
+                local_dw -= 1u16
+            }
+            if local_dw > max_dw { max_dw = local_dw }
+
+            let local_pc: u16 = decl_pc
+            while local_pc > 0u16 && se.get_pointer((local_pc - 1u16).to_u64()).is_null() {
+                local_pc -= 1u16
+            }
+            if local_pc > max_pc { max_pc = local_pc }
+        }
+        data_w = max_dw
+        ptr_c = max_pc
+    }
+
+    let sz: StructSize = StructSize.new(data_w, ptr_c)
+    let stride_words: u32 = sz.total_words()
+    let body_words_u64: u64 = src.element_count.to_u64() * stride_words.to_u64()
+    if body_words_u64 > MAX_INLINE_COMPOSITE_WORDS.to_u64() {
+        fail .ListTooLarge { count: body_words_u64 }
+    }
+    let body_words: u32 = body_words_u64.to_u32()
+    let (obj_seg, obj_word, tag_seg, tag_word, off) =
+        builder_allocate_for_pointer(mut m, dst_seg, dst_word, body_words + 1u32, .List)?
+
+    let list_wp: WirePointer = WirePointer.encode_list(off, .InlineComposite, body_words)?
+    builder_store_ptr(mut m, tag_seg, tag_word.to_u64(), list_wp)
+
+    let elem_tag: WirePointer = WirePointer.encode_inline_composite_tag(src.element_count, sz)?
+    builder_store_ptr(mut m, obj_seg, obj_word.to_u64(), elem_tag)
+
+    let seg_idx: u64 = obj_seg.to_u64()
+    let copy_data_bytes: u64 = data_w.to_u64() << 3u64
+    for e in 0u32..src.element_count {
+        let se: StructReader = src.get_struct(e)?
+        let elem_dst_word: u32 = obj_word + 1u32 + e * stride_words
+        let elem_dst_byte: u64 = elem_dst_word.to_u64() << 3u64
+        for b in 0u64..copy_data_bytes {
+            m.segments[seg_idx].data[elem_dst_byte + b] = se.segs.bytes[se.data_byte_offset + b]
+        }
+        let elem_ptr_base: u32 = elem_dst_word + data_w.to_u32()
+        for p_idx in 0u64..ptr_c.to_u64() {
+            builder_deep_copy_pointer(
+                mut m,
+                obj_seg,
+                elem_ptr_base + p_idx.to_u32(),
+                se.get_pointer(p_idx),
+                mut lim,
+                canonicalize,
+            )?
+        }
+    }
+}
+
+priv fn builder_deep_copy_pointer(
+    mut m: MessageBuilder,
+    dst_seg: u32,
+    dst_word: u32,
+    src: PointerReader,
+    mut lim: ReadLimiter,
+    canonicalize: bool,
+) fails { CapnpError } {
+    if src.is_null() {
+        if !builder_load_ptr(m, dst_seg, dst_word.to_u64()).is_null() {
+            builder_zero_object(mut m, dst_seg, dst_word.to_u64())
+        }
+        builder_store_ptr(mut m, dst_seg, dst_word.to_u64(), WirePointer.null())
+        return ()
+    }
+    if src.nesting_limit == 0u32 {
+        fail .NestingLimitExceeded
+    }
+    let (target_seg, target_word, resolved) = follow_fars(src.segs, src.segment_id, src.ptr_word_idx.to_u64(), mut lim)?
+    let (seg_start, seg_len_words) = segref_span(src.segs, target_seg)?
+
+    match resolved.kind() {
+        .Struct => {
+            let dw: u16 = resolved.struct_data_words()
+            let pc: u16 = resolved.struct_pointer_count()
+            let sw: u64 = resolved.struct_word_size().to_u64()
+            check_word_interval(seg_len_words, target_word, sw)?
+            lim.charge(sw)?
+            let sr: StructReader = StructReader {
+                segs: src.segs,
+                data_byte_offset: seg_start + (target_word << 3u64),
+                segment_id: target_seg,
+                pointer_word_offset: (target_word + dw.to_u64()).to_u32(),
+                data_bits: dw.to_u32() * 64u32,
+                nesting_limit: src.nesting_limit - 1u32,
+                pointer_count: pc,
+            }
+            builder_set_struct_from_reader(mut m, dst_seg, dst_word, sr, mut lim, canonicalize)?
+        },
+        .List => {
+            let es: ElementSize = resolved.list_element_size()
+            if es == .InlineComposite {
+                let word_count: u32 = resolved.list_inline_composite_word_count()
+                let words_with_tag: u64 = word_count.to_u64() + 1u64
+                check_word_interval(seg_len_words, target_word, words_with_tag)?
+                lim.charge(words_with_tag)?
+                let tag: WirePointer = WirePointer.load(src.segs.bytes, seg_start + (target_word << 3u64))
+                let _ = check_inline_composite_tag(tag, word_count)?
+                let elem_count: u32 = tag.inline_composite_tag_element_count()
+                let words_per_elem: u32 = tag.struct_word_size()
+                if words_per_elem == 0u32 {
+                    lim.charge(elem_count.to_u64())?
+                }
+                let lr: ListReader = ListReader {
+                    segs: src.segs,
+                    data_byte_offset: seg_start + ((target_word + 1u64) << 3u64),
+                    segment_id: target_seg,
+                    data_word_offset: (target_word + 1u64).to_u32(),
+                    element_count: elem_count,
+                    step_bits: words_per_elem * 64u32,
+                    struct_data_bits: tag.struct_data_words().to_u32() * 64u32,
+                    nesting_limit: src.nesting_limit - 1u32,
+                    struct_pointer_count: tag.struct_pointer_count(),
+                    element_size: .InlineComposite,
+                }
+                builder_set_list_from_reader(mut m, dst_seg, dst_word, lr, mut lim, canonicalize)?
+            } else {
+                let elem_count: u32 = resolved.list_element_count()
+                let step_bits: u32 = es.step_bits()
+                let word_count: u64 = round_bits_up_to_words(elem_count.to_u64() * step_bits.to_u64())
+                check_word_interval(seg_len_words, target_word, word_count)?
+                lim.charge(word_count)?
+                if es == .Empty {
+                    lim.charge(elem_count.to_u64())?
+                }
+                let lr: ListReader = ListReader {
+                    segs: src.segs,
+                    data_byte_offset: seg_start + (target_word << 3u64),
+                    segment_id: target_seg,
+                    data_word_offset: target_word.to_u32(),
+                    element_count: elem_count,
+                    step_bits,
+                    struct_data_bits: es.data_bits(),
+                    nesting_limit: src.nesting_limit - 1u32,
+                    struct_pointer_count: es.pointer_count(),
+                    element_size: es,
+                }
+                builder_set_list_from_reader(mut m, dst_seg, dst_word, lr, mut lim, canonicalize)?
+            }
+        },
+        .Far => fail .MalformedDoubleFarPointer,
+        .Capability => {
+            if !resolved.is_capability() {
+                fail .UnknownPointerType
+            }
+            if canonicalize {
+                fail .CannotCanonicalizeCapability
+            }
+            if !builder_load_ptr(m, dst_seg, dst_word.to_u64()).is_null() {
+                builder_zero_object(mut m, dst_seg, dst_word.to_u64())
+            }
+            builder_store_ptr(mut m, dst_seg, dst_word.to_u64(), resolved)
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// StructBuilder
+// ---------------------------------------------------------------------------
+
+/// Lightweight `@derive(Copy)` handle to a writable Cap'n Proto struct inside a `MessageBuilder`.
+@derive(Copy, Eq, Show)
+pub struct StructBuilder {
+    priv segment_id: u32,
+    priv data_word: u32,
+    priv data_words: u16,
+    priv pointer_count: u16,
+}
+
+/// Segment ID containing this struct's body.
+@inline(always)
+pub fn StructBuilder.segment_id(s: StructBuilder) -> u32 {
+    s.segment_id
+}
+
+/// Data section length in 64-bit words.
+@inline(always)
+pub fn StructBuilder.data_words(s: StructBuilder) -> u16 {
+    s.data_words
+}
+
+/// Pointer section length in pointers.
+@inline(always)
+pub fn StructBuilder.pointer_count(s: StructBuilder) -> u16 {
+    s.pointer_count
+}
+
+/// Explicit schema default for boolean struct fields (prevents transposing `value` and `default`).
+@derive(Copy, Eq, Show)
+pub enum BoolDefault {
+    False,
+    True,
+}
+
+/// Writes a boolean at `bit_idx` assuming default `false`.
+@inline
+pub fn StructBuilder.set_bool(
+    s: StructBuilder,
+    mut m: MessageBuilder,
+    bit_idx: u64,
+    value: bool,
+) fails { CapnpError } {
+    s.set_bool_with_default(mut m, bit_idx, value, .False)?
+}
+
+/// Writes a boolean at `bit_idx`, XOR-encoded with an explicit schema default (`BoolDefault`).
+pub fn StructBuilder.set_bool_with_default(
+    s: StructBuilder,
+    mut m: MessageBuilder,
+    bit_idx: u64,
+    value: bool,
+    default: BoolDefault,
+) fails { CapnpError } {
+    let max_bits: u64 = s.data_words.to_u64() << 6u64
+    if bit_idx >= max_bits {
+        fail .IndexOutOfBounds { index: bit_idx, len: max_bits }
+    }
+    let def_bool: bool = default == .True
+    let stored: bool = value != def_bool
+    let seg_idx: u64 = s.segment_id.to_u64()
+    let byte_pos: u64 = (s.data_word.to_u64() << 3u64) + (bit_idx >> 3u64)
+    let mask: u8 = 1u8 << (bit_idx & 7u64).to_u8()
+    let cur: u8 = m.segments[seg_idx].data[byte_pos]
+    m.segments[seg_idx].data[byte_pos] = if stored { cur | mask } else { cur & (mask ^ 0xffu8) }
+}
+
+/// Reads a boolean from this builder at `bit_idx`, XOR-decoded with `default`.
+pub fn StructBuilder.get_bool(s: StructBuilder, m: MessageBuilder, bit_idx: u64, default: bool) -> bool {
+    if bit_idx >= (s.data_words.to_u64() << 6u64) {
+        return default
+    }
+    let byte_pos: u64 = (s.data_word.to_u64() << 3u64) + (bit_idx >> 3u64)
+    let raw: bool = ((m.segments[s.segment_id.to_u64()].data[byte_pos] >> (bit_idx & 7u64).to_u8()) & 1u8) != 0u8
+    raw != default
+}
+
+/// Writes a `u8` at byte slot `slot_idx`, XOR-encoded with `default`.
+pub fn StructBuilder.set_u8(
+    s: StructBuilder,
+    mut m: MessageBuilder,
+    slot_idx: u64,
+    value: u8,
+    default: u8,
+) fails { CapnpError } {
+    let max_slots: u64 = s.data_words.to_u64() << 3u64
+    if slot_idx >= max_slots {
+        fail .IndexOutOfBounds { index: slot_idx, len: max_slots }
+    }
+    let byte_pos: u64 = (s.data_word.to_u64() << 3u64) + slot_idx
+    m.segments[s.segment_id.to_u64()].data[byte_pos] = value ^ default
+}
+
+/// Writes an `i8` at byte slot `slot_idx`, XOR-encoded with `default`.
+@inline
+pub fn StructBuilder.set_i8(
+    s: StructBuilder,
+    mut m: MessageBuilder,
+    slot_idx: u64,
+    value: i8,
+    default: i8,
+) fails { CapnpError } {
+    s.set_u8(mut m, slot_idx, value.to_u8(), default.to_u8())?
+}
+
+/// Writes a little-endian `u16` at 2-byte slot `slot_idx`, XOR-encoded with `default`.
+pub fn StructBuilder.set_u16(
+    s: StructBuilder,
+    mut m: MessageBuilder,
+    slot_idx: u64,
+    value: u16,
+    default: u16,
+) fails { CapnpError } {
+    let max_slots: u64 = s.data_words.to_u64() << 2u64
+    if slot_idx >= max_slots {
+        fail .IndexOutOfBounds { index: slot_idx, len: max_slots }
+    }
+    let byte_pos: u64 = (s.data_word.to_u64() << 3u64) + (slot_idx << 1u64)
+    m.segments[s.segment_id.to_u64()].data.put_u16_le(byte_pos, value ^ default)
+}
+
+/// Writes a little-endian `i16` at 2-byte slot `slot_idx`, XOR-encoded with `default`.
+@inline
+pub fn StructBuilder.set_i16(
+    s: StructBuilder,
+    mut m: MessageBuilder,
+    slot_idx: u64,
+    value: i16,
+    default: i16,
+) fails { CapnpError } {
+    s.set_u16(mut m, slot_idx, value.to_u16(), default.to_u16())?
+}
+
+/// Writes a little-endian `u32` at 4-byte slot `slot_idx`, XOR-encoded with `default`.
+pub fn StructBuilder.set_u32(
+    s: StructBuilder,
+    mut m: MessageBuilder,
+    slot_idx: u64,
+    value: u32,
+    default: u32,
+) fails { CapnpError } {
+    let max_slots: u64 = s.data_words.to_u64() << 1u64
+    if slot_idx >= max_slots {
+        fail .IndexOutOfBounds { index: slot_idx, len: max_slots }
+    }
+    let byte_pos: u64 = (s.data_word.to_u64() << 3u64) + (slot_idx << 2u64)
+    m.segments[s.segment_id.to_u64()].data.put_u32_le(byte_pos, value ^ default)
+}
+
+/// Writes a little-endian `i32` at 4-byte slot `slot_idx`, XOR-encoded with `default`.
+@inline
+pub fn StructBuilder.set_i32(
+    s: StructBuilder,
+    mut m: MessageBuilder,
+    slot_idx: u64,
+    value: i32,
+    default: i32,
+) fails { CapnpError } {
+    s.set_u32(mut m, slot_idx, value.to_u32(), default.to_u32())?
+}
+
+/// Writes a little-endian `u64` at 8-byte slot `slot_idx`, XOR-encoded with `default`.
+pub fn StructBuilder.set_u64(
+    s: StructBuilder,
+    mut m: MessageBuilder,
+    slot_idx: u64,
+    value: u64,
+    default: u64,
+) fails { CapnpError } {
+    let max_slots: u64 = s.data_words.to_u64()
+    if slot_idx >= max_slots {
+        fail .IndexOutOfBounds { index: slot_idx, len: max_slots }
+    }
+    let byte_pos: u64 = (s.data_word.to_u64() + slot_idx) << 3u64
+    m.segments[s.segment_id.to_u64()].data.put_u64_le(byte_pos, value ^ default)
+}
+
+/// Writes a little-endian `i64` at 8-byte slot `slot_idx`, XOR-encoded with `default`.
+@inline
+pub fn StructBuilder.set_i64(
+    s: StructBuilder,
+    mut m: MessageBuilder,
+    slot_idx: u64,
+    value: i64,
+    default: i64,
+) fails { CapnpError } {
+    s.set_u64(mut m, slot_idx, value.to_u64(), default.to_u64())?
+}
+
+/// Writes an IEEE 754 `f32` at 4-byte slot `slot_idx`, XOR-encoded with `default`'s bits.
+@inline
+pub fn StructBuilder.set_f32(
+    s: StructBuilder,
+    mut m: MessageBuilder,
+    slot_idx: u64,
+    value: f32,
+    default: f32,
+) fails { CapnpError } {
+    s.set_u32(mut m, slot_idx, std.f32.to_bits(value), std.f32.to_bits(default))?
+}
+
+/// Writes an IEEE 754 `f64` at 8-byte slot `slot_idx`, XOR-encoded with `default`'s bits.
+@inline
+pub fn StructBuilder.set_f64(
+    s: StructBuilder,
+    mut m: MessageBuilder,
+    slot_idx: u64,
+    value: f64,
+    default: f64,
+) fails { CapnpError } {
+    s.set_u64(mut m, slot_idx, std.f64.to_bits(value), std.f64.to_bits(default))?
+}
+
+/// Returns a `PointerBuilder` for pointer slot `ptr_idx`.
+@inline
+pub fn StructBuilder.get_pointer(s: StructBuilder, ptr_idx: u64) -> PointerBuilder fails { CapnpError } {
+    if ptr_idx >= s.pointer_count.to_u64() {
+        fail .IndexOutOfBounds { index: ptr_idx, len: s.pointer_count.to_u64() }
+    }
+    PointerBuilder {
+        segment_id: s.segment_id,
+        ptr_word: s.data_word + s.data_words.to_u32() + ptr_idx.to_u32(),
+    }
+}
+
+/// Initializes pointer slot `ptr_idx` to a new struct of `size`.
+@inline
+pub fn StructBuilder.init_struct(
+    s: StructBuilder,
+    mut m: MessageBuilder,
+    ptr_idx: u64,
+    size: StructSize,
+) -> StructBuilder fails { CapnpError } {
+    s.get_pointer(ptr_idx)?.init_struct(mut m, size)?
+}
+
+/// Gets or upgrades pointer slot `ptr_idx` as a struct of at least `size`.
+@inline
+pub fn StructBuilder.get_or_init_struct(
+    s: StructBuilder,
+    mut m: MessageBuilder,
+    ptr_idx: u64,
+    size: StructSize,
+) -> StructBuilder fails { CapnpError } {
+    s.get_pointer(ptr_idx)?.get_or_init_struct(mut m, size)?
+}
+
+/// Initializes pointer slot `ptr_idx` to a non-composite list of `count` elements of `elem_size`.
+@inline
+pub fn StructBuilder.init_list(
+    s: StructBuilder,
+    mut m: MessageBuilder,
+    ptr_idx: u64,
+    elem_size: ElementSize,
+    count: u32,
+) -> ListBuilder fails { CapnpError } {
+    s.get_pointer(ptr_idx)?.init_list(mut m, elem_size, count)?
+}
+
+/// Initializes pointer slot `ptr_idx` to an `InlineComposite` struct list of `count` elements.
+@inline
+pub fn StructBuilder.init_struct_list(
+    s: StructBuilder,
+    mut m: MessageBuilder,
+    ptr_idx: u64,
+    count: u32,
+    size: StructSize,
+) -> ListBuilder fails { CapnpError } {
+    s.get_pointer(ptr_idx)?.init_struct_list(mut m, count, size)?
+}
+
+/// Writes a NUL-terminated UTF-8 `Text` value into pointer slot `ptr_idx`.
+@inline
+pub fn StructBuilder.set_text(
+    s: StructBuilder,
+    mut m: MessageBuilder,
+    ptr_idx: u64,
+    text: str,
+) fails { CapnpError } {
+    s.get_pointer(ptr_idx)?.set_text(mut m, text)?
+}
+
+/// Writes a raw `Data` byte slice into pointer slot `ptr_idx`.
+@inline
+pub fn StructBuilder.set_data(
+    s: StructBuilder,
+    mut m: MessageBuilder,
+    ptr_idx: u64,
+    data: [u8],
+) fails { CapnpError } {
+    s.get_pointer(ptr_idx)?.set_data(mut m, data)?
+}
+
+/// Sets pointer slot `ptr_idx` to a `Capability` index.
+@inline
+pub fn StructBuilder.set_capability(
+    s: StructBuilder,
+    mut m: MessageBuilder,
+    ptr_idx: u64,
+    cap_index: u32,
+) fails { CapnpError } {
+    s.get_pointer(ptr_idx)?.set_capability(mut m, cap_index)
+}
+
+/// Deep-copies any subtree reachable from `src` into pointer slot `ptr_idx`.
+@inline
+pub fn StructBuilder.copy_pointer(
+    s: StructBuilder,
+    mut m: MessageBuilder,
+    ptr_idx: u64,
+    src: PointerReader,
+    mut lim: ReadLimiter,
+) fails { CapnpError } {
+    s.get_pointer(ptr_idx)?.copy_from(mut m, src, mut lim)?
+}
+
+/// Clears pointer slot `ptr_idx` and zeros its target object.
+@inline
+pub fn StructBuilder.clear_pointer(s: StructBuilder, mut m: MessageBuilder, ptr_idx: u64) fails { CapnpError } {
+    s.get_pointer(ptr_idx)?.clear(mut m)
+}
+
+// ---------------------------------------------------------------------------
+// ListBuilder
+// ---------------------------------------------------------------------------
+
+/// Lightweight `@derive(Copy)` handle to a writable Cap'n Proto list inside a `MessageBuilder`.
+@derive(Copy, Eq, Show)
+pub struct ListBuilder {
+    priv segment_id: u32,
+    priv data_word: u32,
+    priv element_count: u32,
+    priv element_size: ElementSize,
+    priv step_bits: u32,
+    priv struct_data_words: u16,
+    priv struct_pointer_count: u16,
+}
+
+/// Number of elements in this list.
+@inline(always)
+pub fn ListBuilder.len(l: ListBuilder) -> u32 {
+    l.element_count
+}
+
+/// True iff this list has zero elements.
+@inline(always)
+pub fn ListBuilder.is_empty(l: ListBuilder) -> bool {
+    l.element_count == 0u32
+}
+
+/// Wire `ElementSize` of this list.
+@inline(always)
+pub fn ListBuilder.element_size(l: ListBuilder) -> ElementSize {
+    l.element_size
+}
+
+/// Segment ID containing this list's payload.
+@inline(always)
+pub fn ListBuilder.segment_id(l: ListBuilder) -> u32 {
+    l.segment_id
+}
+
+/// Sets a boolean element at `index` in a `Bit` list.
+pub fn ListBuilder.set_bool(l: ListBuilder, mut m: MessageBuilder, index: u32, value: bool) fails { CapnpError } {
+    if index >= l.element_count {
+        fail .IndexOutOfBounds { index: index.to_u64(), len: l.element_count.to_u64() }
+    }
+    if l.element_size != .Bit {
+        fail .IncompatibleElementSize { expected: .Bit, actual: l.element_size }
+    }
+    let bit_pos: u64 = index.to_u64()
+    let byte_pos: u64 = (l.data_word.to_u64() << 3u64) + (bit_pos >> 3u64)
+    let mask: u8 = 1u8 << (bit_pos & 7u64).to_u8()
+    let seg_idx: u64 = l.segment_id.to_u64()
+    let cur: u8 = m.segments[seg_idx].data[byte_pos]
+    m.segments[seg_idx].data[byte_pos] = if value { cur | mask } else { cur & (mask ^ 0xffu8) }
+}
+
+/// Sets a `u8` element at `index`.
+pub fn ListBuilder.set_u8(l: ListBuilder, mut m: MessageBuilder, index: u32, value: u8) fails { CapnpError } {
+    if index >= l.element_count {
+        fail .IndexOutOfBounds { index: index.to_u64(), len: l.element_count.to_u64() }
+    }
+    if l.element_size != .Byte {
+        fail .IncompatibleElementSize { expected: .Byte, actual: l.element_size }
+    }
+    let byte_pos: u64 = (l.data_word.to_u64() << 3u64) + index.to_u64()
+    m.segments[l.segment_id.to_u64()].data[byte_pos] = value
+}
+
+/// Sets an `i8` element at `index`.
+@inline
+pub fn ListBuilder.set_i8(l: ListBuilder, mut m: MessageBuilder, index: u32, value: i8) fails { CapnpError } {
+    l.set_u8(mut m, index, value.to_u8())?
+}
+
+/// Sets a `u16` element at `index`.
+pub fn ListBuilder.set_u16(l: ListBuilder, mut m: MessageBuilder, index: u32, value: u16) fails { CapnpError } {
+    if index >= l.element_count {
+        fail .IndexOutOfBounds { index: index.to_u64(), len: l.element_count.to_u64() }
+    }
+    if l.element_size != .TwoBytes {
+        fail .IncompatibleElementSize { expected: .TwoBytes, actual: l.element_size }
+    }
+    let byte_pos: u64 = (l.data_word.to_u64() << 3u64) + (index.to_u64() << 1u64)
+    m.segments[l.segment_id.to_u64()].data.put_u16_le(byte_pos, value)
+}
+
+/// Sets an `i16` element at `index`.
+@inline
+pub fn ListBuilder.set_i16(l: ListBuilder, mut m: MessageBuilder, index: u32, value: i16) fails { CapnpError } {
+    l.set_u16(mut m, index, value.to_u16())?
+}
+
+/// Sets a `u32` element at `index`.
+pub fn ListBuilder.set_u32(l: ListBuilder, mut m: MessageBuilder, index: u32, value: u32) fails { CapnpError } {
+    if index >= l.element_count {
+        fail .IndexOutOfBounds { index: index.to_u64(), len: l.element_count.to_u64() }
+    }
+    if l.element_size != .FourBytes {
+        fail .IncompatibleElementSize { expected: .FourBytes, actual: l.element_size }
+    }
+    let byte_pos: u64 = (l.data_word.to_u64() << 3u64) + (index.to_u64() << 2u64)
+    m.segments[l.segment_id.to_u64()].data.put_u32_le(byte_pos, value)
+}
+
+/// Sets an `i32` element at `index`.
+@inline
+pub fn ListBuilder.set_i32(l: ListBuilder, mut m: MessageBuilder, index: u32, value: i32) fails { CapnpError } {
+    l.set_u32(mut m, index, value.to_u32())?
+}
+
+/// Sets a `u64` element at `index`.
+pub fn ListBuilder.set_u64(l: ListBuilder, mut m: MessageBuilder, index: u32, value: u64) fails { CapnpError } {
+    if index >= l.element_count {
+        fail .IndexOutOfBounds { index: index.to_u64(), len: l.element_count.to_u64() }
+    }
+    if l.element_size != .EightBytesNonPointer {
+        fail .IncompatibleElementSize { expected: .EightBytesNonPointer, actual: l.element_size }
+    }
+    let byte_pos: u64 = (l.data_word.to_u64() + index.to_u64()) << 3u64
+    m.segments[l.segment_id.to_u64()].data.put_u64_le(byte_pos, value)
+}
+
+/// Sets an `i64` element at `index`.
+@inline
+pub fn ListBuilder.set_i64(l: ListBuilder, mut m: MessageBuilder, index: u32, value: i64) fails { CapnpError } {
+    l.set_u64(mut m, index, value.to_u64())?
+}
+
+/// Sets an IEEE 754 `f32` element at `index`.
+@inline
+pub fn ListBuilder.set_f32(l: ListBuilder, mut m: MessageBuilder, index: u32, value: f32) fails { CapnpError } {
+    l.set_u32(mut m, index, std.f32.to_bits(value))?
+}
+
+/// Sets an IEEE 754 `f64` element at `index`.
+@inline
+pub fn ListBuilder.set_f64(l: ListBuilder, mut m: MessageBuilder, index: u32, value: f64) fails { CapnpError } {
+    l.set_u64(mut m, index, std.f64.to_bits(value))?
+}
+
+/// Returns a `StructBuilder` for element `index` of an `InlineComposite` struct list.
+pub fn ListBuilder.get_struct(l: ListBuilder, index: u32) -> StructBuilder fails { CapnpError } {
+    if index >= l.element_count {
+        fail .IndexOutOfBounds { index: index.to_u64(), len: l.element_count.to_u64() }
+    }
+    if l.element_size != .InlineComposite {
+        fail .IncompatibleElementSize { expected: .InlineComposite, actual: l.element_size }
+    }
+    let stride_words: u32 = l.struct_data_words.to_u32() + l.struct_pointer_count.to_u32()
+    StructBuilder {
+        segment_id: l.segment_id,
+        data_word: l.data_word + index * stride_words,
+        data_words: l.struct_data_words,
+        pointer_count: l.struct_pointer_count,
+    }
+}
+
+/// Returns a `PointerBuilder` for element `index` of a pointer list (`EightBytesPointer`) or
+/// the first pointer of element `index` in an `InlineComposite` struct list.
+pub fn ListBuilder.get_pointer(l: ListBuilder, index: u32) -> PointerBuilder fails { CapnpError } {
+    if index >= l.element_count {
+        fail .IndexOutOfBounds { index: index.to_u64(), len: l.element_count.to_u64() }
+    }
+    if l.struct_pointer_count == 0u16 {
+        fail .IncompatibleElementSize { expected: .EightBytesPointer, actual: l.element_size }
+    }
+    let stride_words: u32 = l.step_bits / 64u32
+    PointerBuilder {
+        segment_id: l.segment_id,
+        ptr_word: l.data_word + index * stride_words + l.struct_data_words.to_u32(),
+    }
+}
+
+/// Writes a `Text` value into pointer list element `index`.
+@inline
+pub fn ListBuilder.set_text(l: ListBuilder, mut m: MessageBuilder, index: u32, text: str) fails { CapnpError } {
+    l.get_pointer(index)?.set_text(mut m, text)?
+}
+
+/// Writes a `Data` slice into pointer list element `index`.
+@inline
+pub fn ListBuilder.set_data(l: ListBuilder, mut m: MessageBuilder, index: u32, data: [u8]) fails { CapnpError } {
+    l.get_pointer(index)?.set_data(mut m, data)?
+}
+
+/// Initializes pointer list element `index` as a nested list.
+@inline
+pub fn ListBuilder.init_sub_list(
+    l: ListBuilder,
+    mut m: MessageBuilder,
+    index: u32,
+    elem_size: ElementSize,
+    count: u32,
+) -> ListBuilder fails { CapnpError } {
+    l.get_pointer(index)?.init_list(mut m, elem_size, count)?
+}
+
+/// Initializes pointer list element `index` as a nested `InlineComposite` struct list.
+@inline
+pub fn ListBuilder.init_sub_struct_list(
+    l: ListBuilder,
+    mut m: MessageBuilder,
+    index: u32,
+    count: u32,
+    size: StructSize,
+) -> ListBuilder fails { CapnpError } {
+    l.get_pointer(index)?.init_struct_list(mut m, count, size)?
+}
+
+/// Deep-copies `src` into pointer list element `index`.
+@inline
+pub fn ListBuilder.copy_pointer(
+    l: ListBuilder,
+    mut m: MessageBuilder,
+    index: u32,
+    src: PointerReader,
+    mut lim: ReadLimiter,
+) fails { CapnpError } {
+    l.get_pointer(index)?.copy_from(mut m, src, mut lim)?
+}
