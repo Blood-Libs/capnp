@@ -1,5 +1,9 @@
 # `capnp` — Pure Blood Cap'n Proto Binary Wire Format
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/capnp@v0.2.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 Independent, clean-room implementation of the **Cap'n Proto zero-copy binary wire format**,
 **standard multi-segment stream framing**, **official packed stream compression**,
 **multi-segment arena builder & zero-copy reader**, **deterministic canonicalization**, and a
@@ -18,7 +22,7 @@ Independent, clean-room implementation of the **Cap'n Proto zero-copy binary wir
 ## Installation
 
 ```sh
-blood pkg add github:Blood-Libs/capnp@v0.1.0
+blood pkg add github:Blood-Libs/capnp@v0.2.0
 ```
 
 ## Quick Start
@@ -134,6 +138,27 @@ let .Some(pt) = schema.find_struct("Point") else { return }
   `using`, annotations, and nested declarations, computing exact data/pointer layouts. Complex
   generic instantiations and cross-file `import` resolution are skipped/recorded verbatim rather
   than resolved from disk (consistent with `caps: []`).
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.2.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against upstream Rust crate using identical fixtures, identical FNV-1a 64-bit output checksums (`4673572878331874878`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 60-capnp Benchmark Workload (Cap'n Proto Standard Frame Zero-Copy + Canonical Check + Arena Copy + Packed Stream Round-Trip + Struct/List Traversal)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.113 ms/call | 0.147 ms/call | **Blood 1.29× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1596 KiB | 2156 KiB | -26% |
+| **Native ELF binary** (stripped release) | 188.0 KiB | 350.9 KiB | -46% |
+| **Release build time** (cold) | 2.0s | 3.7s | 1.9× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.137 ms/call | 0.210 ms/call | **Blood 1.53× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 54.4 KiB / **19.9 KiB** | 76.2 KiB / 29.6 KiB | -33% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 43.9 KiB / **17.9 KiB** | 65.6 KiB / 28.3 KiB | -37% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=26 executed=26 passed=26 failed=0 skipped=0 refused=0` (0.94s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 1.29× faster natively** (`0.113 ms` vs `0.147 ms`) and **Blood is 1.53× faster in WASM32** (-37% `Oz` gz), with `0 unsafe`, `caps: []`, -46% native ELF, and -26% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## License & Attribution
 
