@@ -238,10 +238,7 @@ pub fn WirePointer.to_u64(p: WirePointer) -> u64 {
 /// Loads a `WirePointer` from `bytes` at `byte_offset` (`byte_offset + 8 <= bytes.len()`).
 @inline(always)
 pub fn WirePointer.load(bytes: [u8], byte_offset: u64) -> WirePointer {
-    WirePointer {
-        lo: std.bytes.load_u32_le(bytes, byte_offset),
-        hi: std.bytes.load_u32_le(bytes, byte_offset + 4u64),
-    }
+    WirePointer.from_u64(std.bytes.load_u64_le(bytes, byte_offset))
 }
 
 /// True iff all 64 bits of the wire pointer are zero.
@@ -416,6 +413,7 @@ pub fn WirePointer.encode_capability(index: u32) -> WirePointer {
 
 /// Rounds a byte count up to whole 64-bit Cap'n Proto words (overflow-safe).
 @inline(always)
+@overflow(wrap)
 pub fn round_bytes_up_to_words(bytes: u64) -> u64 {
     if bytes == 0u64 {
         0u64
@@ -426,6 +424,7 @@ pub fn round_bytes_up_to_words(bytes: u64) -> u64 {
 
 /// Rounds a bit count up to whole 64-bit Cap'n Proto words (overflow-safe).
 @inline(always)
+@overflow(wrap)
 pub fn round_bits_up_to_words(bits: u64) -> u64 {
     if bits == 0u64 {
         0u64
@@ -436,6 +435,7 @@ pub fn round_bits_up_to_words(bits: u64) -> u64 {
 
 /// Rounds a bit count up to whole bytes (overflow-safe).
 @inline(always)
+@overflow(wrap)
 pub fn round_bits_up_to_bytes(bits: u64) -> u64 {
     if bits == 0u64 {
         0u64
@@ -460,7 +460,8 @@ priv fn check_inline_composite_tag(tag: WirePointer, word_count: u32) -> u32 fai
 
 /// Computes the target word index from `(ptr_word, offset_in_words)` within a segment of
 /// `seg_len_words` words, allowing one-past-the-end (`== seg_len_words`) just like upstream.
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn checked_target_word(ptr_word: u64, offset_in_words: i64, seg_len_words: u64) -> u64 fails { CapnpError } {
     let target: i64 = ptr_word.to_i64() + offset_in_words
     if target < 0i64 || target.to_u64() > seg_len_words {
@@ -470,7 +471,8 @@ priv fn checked_target_word(ptr_word: u64, offset_in_words: i64, seg_len_words: 
 }
 
 /// Verifies that `[start_word .. start_word + word_count)` lies completely within `0..seg_len_words`.
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn check_word_interval(seg_len_words: u64, start_word: u64, word_count: u64) fails { CapnpError } {
     if start_word > seg_len_words || word_count > seg_len_words - start_word {
         fail .OutOfBoundsPointer

@@ -2,6 +2,25 @@
 
 All notable changes to `capnp` are documented in this file.
 
+## [0.2.0] - 2026-12-31
+
+### Performance
+Major wire-codec, packed-stream, arena-builder, and reader optimization pass preserving 100% public API compatibility, bit-for-bit Cap'n Proto wire parity, `caps: []`, and `0 unsafe`:
+
+- **SIMD `u8x16.swizzle` packed stream encoder & decoder (`packed.blood`):**
+  - Replaced byte-by-byte bit-masking and `Vec.push` loops in packing with 16-byte `u8x16` loads, `(v != 0).bitmask()`, and 1-instruction `u8x16.swizzle` (`vpshufb` / WASM `i8x16.swizzle`) via 4 KiB `PACK_LUT` + 256 B `POPCNT8` tables, pairing consecutive sparse words with `u8x16.alignr` and scanning literal/zero runs with borrow-free SWAR zero-byte masks and 16-byte SIMD copies.
+  - Eliminated the intermediate `write_message_to_bytes` heap allocation and full-message copy in `write_packed_message` for single-segment builders by packing the framing header word and segment 0 directly into one output buffer.
+  - Rewrote `unpack_words_into_cursor_ex` and `unpack_into` with 1-instruction `u8x16.swizzle` (`UNPACK_LUT`) for sparse words, 2-way ILP branchless scalar tail decoding (`decode_tagged_word_u64`), 16-byte SIMD literal-run copies, and O(1) zero-run skips on zeroed buffers.
+  - Added single-segment fast path in `take_packed_message` that decodes header word 0 in registers (zero `hdr_buf` allocation) and constructs `OwnedMessage` directly without re-parsing the segment table.
+- **Inline segment 0 & bulk `memcpy` deep-copy in `MessageBuilder` (`builder.blood`):**
+  - Stored segment 0 inline inside `MessageBuilder` (`seg0_data`, `seg0_cap_words`, `seg0_used_words`) with lazy `extra_segs`, eliminating the segment-table heap allocation and extra indirection for single-segment messages.
+  - Replaced byte-by-byte copy loops across `builder_set_struct_from_reader`, `builder_set_list_from_reader`, `builder_deep_copy_pointer`, `PointerBuilder.set_text`, `PointerBuilder.set_data`, and `builder_copy_bytes_internal` with bulk `copy_from_slice` / `copy_from_str` / `copy_within`.
+  - Added direct struct and primitive-list fast paths in `builder_deep_copy_pointer` with single-load `resolve_slot` and `dst_known_null` propagation to skip redundant null checks on freshly allocated children.
+- **Single-load pointer decoding, canonical check & reader fast paths (`pointer.blood`, `framing.blood`, `reader.blood`, `canonical.blood`):**
+  - Replaced paired `load_u32_le` / `put_u32_le` pointer loads/stores with single 64-bit `load_u64_le` / `put_u64_le`.
+  - Unified `PointerReader` slot resolution (`resolve_slot` + `@cold follow_fars_slow`) to eliminate triple `segref_span` and double `WirePointer.load` calls in `get_struct`, `get_list`, `get_text`, `get_data`, and `total_size`.
+  - Added single-segment fast paths in `take_message_from_flat_slice`, `segref_span`, and `is_canonical_message`, plus direct shift indexing in `ListReader.get_{u8,u16,u32,u64}` and `@overflow(wrap)` on verified hot loops.
+
 ## [0.1.0] - 2026-12-30
 
 ### Added

@@ -93,6 +93,7 @@ pub fn ReadLimiter.is_enforced(l: ReadLimiter) -> bool {
 
 /// Charges `words` against the traversal budget, failing with `ReadLimitExceeded` if exhausted.
 @inline(always)
+@overflow(wrap)
 pub fn ReadLimiter.charge(mut l: ReadLimiter, words: u64) fails { CapnpError } {
     if !l.enforced {
         return ()
@@ -120,20 +121,32 @@ priv struct SegmentRef {
 }
 
 /// Returns `(byte_offset_in_slice, length_in_words)` for segment `seg_id` with zero heap allocations.
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn segref_span(s: SegmentRef, seg_id: u32) -> (u64, u64) fails { CapnpError } {
+    if s.segment_count == 1u32 {
+        if seg_id != 0u32 {
+            fail .InvalidSegmentId { id: seg_id }
+        }
+        let d_off: u64 = s.data_offset.to_u64()
+        return (d_off, (s.bytes.len() - d_off) >> 3u64)
+    }
+    segref_span_multi(s, seg_id)?
+}
+
+@cold
+@overflow(wrap)
+priv fn segref_span_multi(s: SegmentRef, seg_id: u32) -> (u64, u64) fails { CapnpError } {
     if seg_id >= s.segment_count {
         fail .InvalidSegmentId { id: seg_id }
     }
-    let d_off: u64 = s.data_offset.to_u64()
-    if s.segment_count == 1u32 {
-        return (d_off, (s.bytes.len() - d_off) >> 3u64)
-    }
     let idx: u64 = seg_id.to_u64()
-    let byte_off: u64 = d_off
-    for i in 0u64..idx {
+    let byte_off: u64 = s.data_offset.to_u64()
+    let i: u64 = 0u64
+    while i < idx {
         let seg_w: u64 = std.bytes.load_u32_le(s.bytes, 4u64 + (i << 2u64)).to_u64()
         byte_off += seg_w << 3u64
+        i += 1u64
     }
     let len_words: u64 = std.bytes.load_u32_le(s.bytes, 4u64 + (idx << 2u64)).to_u64()
     (byte_off, len_words)
@@ -224,15 +237,46 @@ pub fn MessageView.segment_bytes(v: MessageView, seg_id: u32) -> [u8] fails { Ca
 
 /// Validates and parses one standard-framed Cap'n Proto message from the front of `bytes` with
 /// zero copies and zero heap allocations, returning `(MessageView, trailing_bytes)`.
+@overflow(wrap)
 pub fn take_message_from_flat_slice(bytes: [u8], opts: ReaderOptions) -> (MessageView, [u8]) fails { CapnpError } {
     let n: u64 = bytes.len()
-    if n == 0u64 {
-        fail .EmptySlice
-    }
     if n < BYTES_PER_WORD {
+        if n == 0u64 {
+            fail .EmptySlice
+        }
         fail .MessageEndsPrematurely { expected_words: 1u64, actual_words: 0u64 }
     }
-    let seg_count_minus_1: u32 = std.bytes.load_u32_le(bytes, 0u64)
+    let hdr0: u64 = std.bytes.load_u64_le(bytes, 0u64)
+    let seg_count_minus_1: u32 = (hdr0 & 0xffff_ffffu64).to_u32()
+    if seg_count_minus_1 == 0u32 {
+        // Single-segment fast path (1 header word = 8 bytes)
+        let total_words: u64 = hdr0 >> 32u64
+        if opts.traversal_limit_in_words != std.u64.MAX && total_words > opts.traversal_limit_in_words {
+            fail .MessageTooLarge {
+                words: total_words,
+                limit: opts.traversal_limit_in_words,
+            }
+        }
+        let total_body_bytes: u64 = total_words << 3u64
+        let remaining_bytes: u64 = n - 8u64
+        if remaining_bytes < total_body_bytes {
+            fail .MessageEndsPrematurely {
+                expected_words: total_words,
+                actual_words: remaining_bytes >> 3u64,
+            }
+        }
+        let msg_len: u64 = 8u64 + total_body_bytes
+        let view: MessageView = MessageView {
+            segs: SegmentRef {
+                bytes: bytes[0u64..msg_len],
+                segment_count: 1u32,
+                data_offset: 8u32,
+            },
+            options: opts,
+        }
+        return (view, bytes[msg_len..n])
+    }
+
     let seg_count: u64 = seg_count_minus_1.to_u64() + 1u64
     if seg_count == 0u64 || seg_count >= MAX_SEGMENTS_COUNT {
         fail .InvalidNumberOfSegments { count: seg_count }
@@ -245,15 +289,15 @@ pub fn take_message_from_flat_slice(bytes: [u8], opts: ReaderOptions) -> (Messag
         }
     }
     let max_safe_words: u64 = std.u64.MAX >> 3u64
-    let total_words: u64 = 0u64
-    let first_seg_words: u64 = std.bytes.load_u32_le(bytes, 4u64).to_u64()
-    total_words = first_seg_words
-    for i in 1u64..seg_count {
+    let total_words: u64 = hdr0 >> 32u64
+    let i: u64 = 1u64
+    while i < seg_count {
         let seg_w: u64 = std.bytes.load_u32_le(bytes, 4u64 + (i << 2u64)).to_u64()
         if seg_w > max_safe_words - total_words {
             fail .MessageSizeOverflow
         }
         total_words += seg_w
+        i += 1u64
     }
     if opts.traversal_limit_in_words != std.u64.MAX && total_words > opts.traversal_limit_in_words {
         fail .MessageTooLarge {
@@ -298,6 +342,24 @@ pub struct OwnedMessage {
     priv data_offset: u32,
     priv total_words: u64,
     priv options: ReaderOptions,
+}
+
+/// Builds an `OwnedMessage` from an already-validated framed buffer without re-parsing the header.
+@inline(always)
+priv fn owned_message_from_validated(
+    move bytes: Vec<u8>,
+    segment_count: u32,
+    data_offset: u32,
+    total_words: u64,
+    options: ReaderOptions,
+) -> OwnedMessage {
+    OwnedMessage {
+        bytes,
+        segment_count,
+        data_offset,
+        total_words,
+        options,
+    }
 }
 
 /// Builds an `OwnedMessage` from an owned framed message buffer after validating its segment table.

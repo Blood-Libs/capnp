@@ -5,7 +5,7 @@
 /// freestanding `wasm32-unknown-unknown` compatible.
 Package {
     name: "capnp"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "."
     caps: []
 }
