@@ -1,0 +1,29 @@
+# capnp (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) Cap'n Proto zero-copy binary wire format, packed compression, multi-segment arena reader/builder, and canonicalizer
+
+- Version: v0.2.0
+- Package name: capnp
+- Install: `blood pkg add github:Blood-Libs/capnp@v0.2.0`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Data & Serialization
+- Repository: https://github.com/Blood-Libs/capnp
+- Docs: https://blood-libs.github.io/capnp/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.113 ms vs Rust 0.147 ms (1.29x Rust/Blood)
+- WASM32: Blood 0.137 ms vs Rust 0.210 ms
+- Native ELF: Blood 188.0 KiB vs Rust 350.9 KiB (-46%)
+- Peak RSS: Blood 1596 KiB vs Rust 2156 KiB (-26%)
+
+## Modules (8 source files, 8600 LOC, 32 pub fn)
+- `builder.blood` (1874 LOC, 0 pub fn, 7 pub types)
+- `canonical.blood` (308 LOC, 6 pub fn, 0 pub types)
+- `error.blood` (96 LOC, 0 pub fn, 2 pub types)
+- `framing.blood` (531 LOC, 11 pub fn, 4 pub types)
+- `packed.blood` (1482 LOC, 11 pub fn, 0 pub types)
+- `pointer.blood` (480 LOC, 3 pub fn, 17 pub types)
+- `reader.blood` (1056 LOC, 0 pub fn, 3 pub types)
+- `schema.blood` (1072 LOC, 1 pub fn, 10 pub types)
